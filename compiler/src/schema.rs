@@ -1,7 +1,9 @@
 //! Schema syntax, validation and the deterministic IR consumed by both generators.
 mod ast;
 mod cycles;
+mod redact;
 mod relations;
+pub use redact::redact_credentials;
 mod syntax;
 
 use std::{
@@ -193,10 +195,11 @@ fn diagnostic(source: &str, span: Range<usize>, message: &str) -> String {
         .with_message(message)
         .with_label(Label::new(("schema", span)).with_message(message))
         .finish();
+    let masked = redact::diagnostic_source(source);
     report
-        .write(("schema", Source::from(source)), &mut rendered)
+        .write(("schema", Source::from(masked.as_str())), &mut rendered)
         .expect("writing to memory");
-    String::from_utf8(rendered).expect("Ariadne emits UTF-8")
+    redact_credentials(&String::from_utf8(rendered).expect("Ariadne emits UTF-8"))
 }
 
 fn canonical_default(kind: &str, value: &Value, enums: &[Enum]) -> Option<String> {

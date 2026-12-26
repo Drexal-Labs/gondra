@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "packages": {
+    "@gondra/generator-openapi": {
+      "1.0.0": {
+        "metadata": {
+          "kind": "openapi-components",
+          "gondra": ">=0.2.0, <1.0.0",
+          "dependencies": {}
+        },
+        "sha256": "881f8b9b34f3bdb7b22efd87f7cce99f4c0df02c91616ca8eab0d85cec4568cf",
+        "signature": "a11e92eabb85f04300bfac50f774c029e09b8dfe38b439c93cadec6cd6ee5e9b3a483a21400369ae69d015b41fe15378643e016dfa65525f4afa285bbb95a305"
+      }
+    }
+  }
+}

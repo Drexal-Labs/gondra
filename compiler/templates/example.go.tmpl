@@ -1,0 +1,34 @@
+// Command example checks the PostgreSQL connection through the generated client.
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	db __GONDRA_IMPORT__
+)
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := run(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context) error {
+	client, err := db.Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	var database string
+	if err := client.Raw("SELECT current_database()").Scan(ctx, &database); err != nil {
+		return err
+	}
+	fmt.Println("Connected to", database)
+	return nil
+}

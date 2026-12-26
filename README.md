@@ -4,10 +4,9 @@ Gondra generates a typed Go client and PostgreSQL DDL from a declarative schema.
 
 ## Try the example
 
-Install stable Rust, Go 1.25 or later, and Docker. From the repository root, build the CLI and generate the example client.
+Install Go 1.25 or later and Docker for the example. Use the [standalone CLI](docs/production.md) when release binaries are available. To build from the checkout, install stable Rust and run `cargo install --locked --path compiler`. From the repository root, generate the example client.
 
 ```sh
-cargo install --locked --path compiler
 gondra validate --schema examples/basic/schema.gondra
 gondra generate --schema examples/basic/schema.gondra
 ```
@@ -38,16 +37,22 @@ The generated Go package and SQL live in the adjacent `db/` directory. The `--sc
 
 ## Start a new Go project
 
-Set `GONDRA_CHECKOUT` to the absolute path of your Gondra checkout when testing an unpublished revision. From an empty application directory, initialize a Go module, scaffold Gondra, and generate the client.
+The standalone CLI needs Go 1.25 or later to build application code. The [installation guide](docs/production.md) covers binary installs and releases. To build an unpublished revision, use `cargo install --locked --path compiler` from the checkout.
 
 ```sh
-go mod init example.com/library
-gondra init
+gondra init library --module example.com/library --non-interactive
+cd library
 gondra validate
 gondra generate
-go mod edit -replace "github.com/Drexal-Labs/gondra=${GONDRA_CHECKOUT}"
-go mod tidy
 ```
+
+Initialization creates the Go module, config, schema, migrations directory, generated client, seed and a small application in `cmd/example`. For development against an unpublished revision, point Go at your local source checkout before resolving dependencies.
+
+```sh
+go mod edit -replace "github.com/Drexal-Labs/gondra=/absolute/path/to/gondra"
+```
+
+Run `gondra install --tidy` to resolve the generated client dependencies for either installation.
 
 Point `DATABASE_URL` at a fresh application database, then run the first migration and seed. The starter seed upserts a user through your own generated client.
 
@@ -58,6 +63,23 @@ gondra studio
 ```
 
 Open the local session link printed by Studio to browse the new record, inspect its schema and see the applied migration. `gondra studio --write` enables confirmed editing on a development database.
+
+## CLI workflows
+
+| Command | Behavior |
+| --- | --- |
+| `gondra dev` | Validate and regenerate on schema edits in a terminal. Use `--once` for one pass or `--watch` to watch in a script. |
+| `gondra doctor --database` | Check the module, formatter, schema and PostgreSQL connection. Omit `--database` to run offline. |
+| `gondra add example.com/module@v1.2.3`, `gondra remove example.com/module` | Add or remove one module using the Go toolchain. |
+| `gondra install`, `gondra list` | Download dependencies or list the resolved Go graph. Pass `install --tidy` to reconcile imports with `go.mod` first. |
+| `gondra update [MODULE...]` | Update the selected modules, or all direct requirements if none are named. |
+| `gondra update --cli --check` | Check the official release channel. Omit `--check` to verify and install. Use `--to VERSION` to select a release. |
+| `gondra db inspect`, `gondra db connect` | Print the live catalog or start a SQL session. `db connect --command 'select 1'` also works in CI. |
+| `gondra db reset --force` | Reset the managed database and replay its migrations. Add `--seed` to run the project seed. |
+| `gondra plugin add @gondra/generator-openapi` | Install the signed bundled OpenAPI generator. Run `gondra generate` to write its output. See the [plugin guide](docs/plugins.md). |
+| `gondra completion bash` | Print a completion script. Bash, Zsh, Fish, PowerShell and Elvish are supported. |
+
+`gondra list` uses the active Go workspace. Commands that change dependencies operate on the nearest module with `GOWORK=off`, so they use that module’s `go.mod` replacements and keep the edit scoped to one application. Go’s proxy, checksum, and authentication settings apply. They report changes to direct and indirect requirements. A failed resolution leaves the module files intact. `--json` returns machine-readable results, `--quiet` suppresses status messages, and `--non-interactive` disables prompts.
 
 ## Evolving a schema
 

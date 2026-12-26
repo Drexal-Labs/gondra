@@ -124,6 +124,14 @@ fn api(
         .to_string()
         .into_bytes())
 }
+pub fn inspect(env: &str) -> Result<serde_json::Value> {
+    let mut client = migration::connect_unlocked(env)?;
+    let mut tx = client.build_transaction().read_only(true).start()?;
+    let result = db::catalog(&mut tx, false).map_err(|error| error.1)?;
+    tx.commit()?;
+    Ok(result)
+}
+
 pub fn serve(env: &str, port: u16, write: bool, as_json: bool) -> Result<()> {
     let mut client = migration::connect_unlocked(env)?;
     let mut random = [0u8; 32];

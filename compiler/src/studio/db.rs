@@ -48,7 +48,7 @@ fn tables(tx: &mut Transaction) -> ApiResult<Vec<Table>> {
         .map(|(name, columns)| Table { name, columns })
         .collect())
 }
-fn catalog(tx: &mut Transaction, writable: bool) -> ApiResult<Value> {
+pub(super) fn catalog(tx: &mut Transaction, writable: bool) -> ApiResult<Value> {
     let db = tx.query_one("SELECT current_database(), current_schema()::text", &[])?;
     let tables = tables(tx)?;
     let links=tx.query("SELECT l.relname, ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY AS k(n,o) JOIN pg_attribute a ON a.attrelid=l.oid AND a.attnum=k.n ORDER BY k.o),

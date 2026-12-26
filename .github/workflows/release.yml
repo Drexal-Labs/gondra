@@ -3,7 +3,12 @@ on:
   pull_request:
     paths:
       - compiler/Cargo.toml
+      - compiler/src/self_update.rs
+      - compiler/src/self_update/**
       - scripts/package_release.py
+      - scripts/release_manifests.py
+      - scripts/test_release_manifests.py
+      - scripts/install.sh
       - .github/workflows/release.yml
   release:
     types: [published]
@@ -18,14 +23,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15, windows-2022]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name || github.event.pull_request.head.sha }}
           persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - if: runner.os == 'Windows'
+        name: Configure AWS-LC native build tools
+        shell: pwsh
+        run: |
+          cmake --version
+          'AWS_LC_SYS_PREBUILT_NASM=1' >> $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@stable
+      - name: Test signed release verification and native executable replacement
+        run: cargo test --locked --bin gondra self_update::tests
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -44,29 +60,101 @@ jobs:
           name: gondra-${{ matrix.runner }}
           path: dist/
           if-no-files-found: error
-  assets:
-    if: github.event_name == 'release'
+  manifests:
     needs: package
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.pull_request.head.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: gondra-*
           merge-multiple: true
           path: dist
-      - name: Check and attach the three archives and checksum list
+      - name: Generate and validate the package definitions and checksums
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          tag="${RELEASE_TAG:-$(python3 -c 'import tomllib; print("v" + tomllib.load(open("compiler/Cargo.toml","rb"))["package"]["version"])')}"
+          python3 -B scripts/test_release_manifests.py
+          python3 scripts/release_manifests.py --tag "$tag" --dist dist
+          ruby -c dist/gondra.rb
+          (cd dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution
+          path: dist/
+  release:
+    if: github.event_name == 'release'
+    needs: manifests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution
+          path: dist
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Sign, verify signer identity, then publish release assets
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          archives=(gondra-*.tar.gz gondra-*.zip)
-          [[ ${#archives[@]} -eq 3 ]]
-          sha256sum "${archives[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
-          gh release upload "$RELEASE_TAG" "${archives[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-          gh release upload "$RELEASE_TAG" SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$RELEASE_TAG" --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+          gh release upload "$RELEASE_TAG" gondra-* gondra.rb gondra.json SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$RELEASE_TAG" SHA256SUMS.sigstore.json --clobber --repo "$GITHUB_REPOSITORY"
+  feed:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: gondra-stable-package-feed
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          path: feed
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution
+          path: assets
+      - name: Advance the stable Homebrew tap and Scoop bucket
+        working-directory: feed
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          if git ls-remote --exit-code --heads origin distribution > /dev/null; then
+            git fetch --depth=1 origin refs/heads/distribution
+            git switch -c distribution FETCH_HEAD
+            if [[ -f bucket/gondra.json ]]; then
+              newer=$(python3 -c 'import json,os; parts=lambda s: tuple(map(int,s.split("."))); print(int(parts(os.environ["RELEASE_TAG"][1:]) >= parts(json.load(open("bucket/gondra.json"))["version"])))')
+              [[ "$newer" == 1 ]] || exit 0
+            fi
+          else
+            status=$?
+            [[ "$status" -eq 2 ]] || exit "$status"
+            git switch --orphan distribution
+          fi
+          mkdir -p Formula bucket
+          cp ../assets/gondra.rb Formula/gondra.rb
+          cp ../assets/gondra.json bucket/gondra.json
+          git add Formula/gondra.rb bucket/gondra.json
+          if ! git diff --staged --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Distribute Gondra $RELEASE_TAG"
+            git push origin HEAD:refs/heads/distribution
+          fi

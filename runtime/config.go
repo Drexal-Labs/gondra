@@ -17,7 +17,8 @@ import (
 // overrides are known. An inactive profile can refer to secrets absent locally.
 type configSection struct {
 	Database struct {
-		URL *string `toml:"url"`
+		URL      *string `toml:"url"`
+		Provider *string `toml:"provider"`
 	} `toml:"database"`
 	Logging struct {
 		Queries     any `toml:"queries"`
@@ -55,7 +56,13 @@ func loadFile() (configSection, error) {
 	if env == "" {
 		env = "development"
 	}
-	profile := file.Environments[env]
+	profile, found := file.Environments[env]
+	if !found && env != "development" {
+		return configSection{}, errors.New("unknown Gondra configuration environment")
+	}
+	if profile.Database.Provider != nil {
+		file.Database.Provider = profile.Database.Provider
+	}
 	if profile.Database.URL != nil {
 		file.Database.URL = profile.Database.URL
 	}
@@ -70,6 +77,15 @@ func loadFile() (configSection, error) {
 	}
 	if profile.Pool.Min != nil {
 		file.Pool.Min = profile.Pool.Min
+	}
+	if file.Database.Provider != nil {
+		provider, err := expandSetting(*file.Database.Provider)
+		if err != nil {
+			return configSection{}, err
+		}
+		if provider != "postgresql" {
+			return configSection{}, errors.New("database.provider must be postgresql")
+		}
 	}
 	return file, nil
 }

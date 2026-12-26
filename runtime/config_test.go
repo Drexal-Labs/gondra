@@ -63,3 +63,38 @@ func TestConfigMalformedDoesNotEchoContents(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestRuntimeReadsExtendedProjectConfiguration(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "gondra.toml")
+	data := `[project]
+name="sample"
+[compiler]
+gofmt="gofmt"
+[studio]
+port=5805
+[plugins]
+cache="cache"
+[database]
+provider="postgresql"
+url="postgres://example.invalid/sample"
+[environments.test.database]
+provider="${GONDRA_TEST_PROVIDER}"
+`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GONDRA_CONFIG", file)
+	t.Setenv("GONDRA_ENV", "test")
+	t.Setenv("GONDRA_TEST_PROVIDER", "postgresql")
+	if url, _, err := ConnectionSettings("UNSET_GONDRA_TEST_DSN", "", nil); err != nil || url != "postgres://example.invalid/sample" {
+		t.Fatalf("%q %v", url, err)
+	}
+	t.Setenv("GONDRA_TEST_PROVIDER", "sqlite")
+	if _, _, err := ConnectionSettings("UNSET_GONDRA_TEST_DSN", "", nil); err == nil {
+		t.Fatal("accepted unsupported provider")
+	}
+	t.Setenv("GONDRA_ENV", "typo")
+	if _, _, err := ConnectionSettings("UNSET_GONDRA_TEST_DSN", "", nil); err == nil {
+		t.Fatal("accepted unknown environment")
+	}
+}

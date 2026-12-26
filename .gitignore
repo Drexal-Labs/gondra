@@ -2,3 +2,5 @@
 /gondra
 **/.gondra.lock
 *.prof
+**/.gondra/
+**/.gondra-plugin-outputs.lock

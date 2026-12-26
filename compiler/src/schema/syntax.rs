@@ -19,7 +19,7 @@ impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Name(s) | Self::Number(s) => write!(f, "{s}"),
-            Self::String(s) => write!(f, "{s:?}"),
+            Self::String(_) => write!(f, "string literal"),
             Self::Symbol(c) => write!(f, "{c}"),
         }
     }

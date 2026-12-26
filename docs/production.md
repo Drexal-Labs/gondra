@@ -10,19 +10,73 @@ go get "github.com/Drexal-Labs/gondra/runtime@$tag"
 go mod tidy
 ```
 
-Download the archive for your operating system and CPU from the repository's GitHub Releases page. The archive's suffix is the Rust host target. Linux builds use Ubuntu 24.04, glibc and system OpenSSL. macOS and Windows builds use the operating system's TLS stack. Download `SHA256SUMS` from the same release and verify your archive before unpacking. On Linux, from the download directory:
+Official releases provide standalone CLI binaries and archives for 64-bit Intel/AMD and ARM on Linux, macOS and Windows. Linux builds target glibc on Ubuntu 24.04 and use system OpenSSL. Go applications require the Go runtime dependency shown above. Developers working with the prebuilt CLI do not need a Rust toolchain.
+
+### Linux installer and manual verification
+
+From a trusted tagged source checkout, run `sh scripts/install.sh --version "$tag"`. It installs into `~/.local/bin`, verifies the signed checksum list with Sigstore cosign 3, checks the binary digest and version, then replaces the destination. `--dir` selects another directory. Without a version it selects GitHub's latest published stable release. It uses an authenticated GitHub CLI for private repository downloads and curl for public releases. The public latest-release lookup also uses Python 3.
+
+To install manually, download your archive, `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the same official release. On Linux:
 
 ```sh
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/Drexal-Labs/gondra/.github/workflows/release.yml@refs/tags/$tag" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 tar -xzf "gondra-$tag-x86_64-unknown-linux-gnu.tar.gz"
 ./gondra --version
 ```
 
-On macOS, compare `shasum -a 256 <archive>` with the corresponding line in `SHA256SUMS`. On Windows, compare `Get-FileHash -Algorithm SHA256 <archive>` and extract the ZIP. Install the verified executable in the deployment job's `PATH`. To build from the tagged source on another platform:
+On macOS, compare `shasum -a 256 <archive>` with the signed list. On Windows, compare `Get-FileHash -Algorithm SHA256 <archive>`, extract the ZIP, and run `gondra.exe --version`. Install the verified executable on `PATH`. To build from source on another platform:
 
 ```sh
 cargo install --locked --git https://github.com/Drexal-Labs/gondra.git --tag "$tag" gondra
 ```
+
+### Homebrew and Scoop
+
+Each release contains a version-pinned `gondra.rb` Homebrew formula and `gondra.json` Scoop manifest. The `distribution` branch tracks the newest published stable package definitions under `Formula/` and `bucket/`. It first appears after the first signed stable release. A Homebrew installation can register this branch as a local tap:
+
+```sh
+tap="$(brew --repository)/Library/Taps/drexal-labs/homebrew-gondra"
+mkdir -p "$(dirname "$tap")"
+git clone --single-branch --branch distribution https://github.com/Drexal-Labs/gondra.git "$tap"
+brew install drexal-labs/gondra/gondra
+```
+
+Update the tap with `git -C "$tap" pull --ff-only` and `brew upgrade drexal-labs/gondra/gondra`. With Scoop, add the same stable branch to the local buckets directory and install by bucket name:
+
+```powershell
+$scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { "$HOME\scoop" }
+$bucket = Join-Path $scoopRoot 'buckets\gondra'
+git clone --single-branch --branch distribution https://github.com/Drexal-Labs/gondra.git $bucket
+scoop install gondra/gondra
+```
+
+For a pinned version, the release's `gondra.rb` can be copied into a local Homebrew tap's `Formula` directory. Scoop accepts `scoop install .\gondra.json`. Verify their digests against the signed list. The manifests download archives from GitHub using URLs accessible to the package manager. For private repositories, authenticate the GitHub CLI (`gh auth login` or a scoped `GH_TOKEN`) and clone the tap/bucket using Git's credential helper. Before `brew install` or `scoop install`, run the matching command from a trusted Gondra source checkout:
+
+```sh
+python3 scripts/cache_private_package.py homebrew
+```
+
+```powershell
+python scripts/cache_private_package.py scoop
+```
+
+The helper uses GitHub CLI authentication to prefetch the archive and release manifest, verifies the workflow's Sigstore signature using cosign 3, compares the signed manifest with the checked-out formula or bucket definition, and populates the archive at the package manager's own cache path. The regular install/upgrade command then consumes the cached, checksum-pinned archive. Pull the feed and repeat the cache command before each upgrade. `--scoop-root` selects a custom Scoop installation. Credentials are confined to the GitHub client and stay out of formulas, manifests and archive URLs.
+
+### CLI self-updates
+
+```sh
+gondra update --cli --check
+gondra update --cli
+gondra update --cli --channel beta
+gondra update --cli --to v0.3.0-beta.1
+```
+
+`--check` reads release metadata without downloading or replacing an executable. Stable chooses the highest compatible, completed non-prerelease. Beta also considers prereleases. An exact semantic version may intentionally downgrade the CLI. Without `--to`, updates only advance. Set `GH_TOKEN` or `GITHUB_TOKEN` with read access for a private repository. The updater contacts the canonical GitHub API over HTTPS and verifies the checksum list's Sigstore bundle against the GitHub Actions issuer and the exact repository workflow and tag. It verifies the binary digest and version before replacing the running executable and checks the installed version again. Use the package manager's upgrade command to keep its installation ledger in sync.
+
+Interactive commands can display a cached stable-version notice. The latest-release lookup has a short timeout and is attempted at most once per day. Set `GONDRA_NO_UPDATE_NOTICES=1` to disable it. CI, quiet and JSON output suppress notices. Project dependency updates use `gondra update` without `--cli`.
 
 For a private repository, authenticate Git using your organization's credential helper or CI checkout identity. Include `github.com/Drexal-Labs/*` in `GOPRIVATE` for direct module downloads. For an internal Go proxy, configure `GOPROXY` to its HTTPS URL, set `GONOPROXY=none` and include `github.com/Drexal-Labs/*` in `GONOSUMDB`. Store registry credentials in the CI secret manager. A private proxy can then serve the tag without sending its module path to the public checksum service.
 
@@ -87,8 +141,14 @@ For data loss or an incompatible application/schema combination, restore to a se
 
 ## Release packaging
 
-Pull requests that change the CLI manifest or release packaging build candidate archives on native Linux, macOS and Windows runners. Each runner extracts its archive and validates the four-model example with the packaged CLI. Publishing a GitHub release with a `v` tag runs the same packaging jobs and then attaches the release assets. It verifies the tag against `compiler/Cargo.toml`, builds with the locked dependencies, runs the executable's version command, and attaches three archives plus `SHA256SUMS`. The publishing job needs permission to upload assets to that release. A local package can be checked without publishing:
+The native build matrix targets Linux x64 and ARM64, macOS Intel and Apple Silicon, and Windows x64 and ARM64. Pull requests that affect packaging run tests and smoke-test the unpacked binaries. The smoke test initializes and validates a project whose path contains spaces and generates OpenAPI with the offline bundled plugin. The packaging script checks the release tag against `compiler/Cargo.toml`.
+
+A published `v` release produces six standalone executables, six archives and the two package-manager manifests. The release job signs `SHA256SUMS` with the ephemeral GitHub Actions OIDC identity, verifies it, and publishes its Sigstore bundle last. The production Sigstore service records signing evidence in its transparency log. This includes the workflow identity for private repositories as well. The job needs GitHub `id-token: write` for signing and `contents: write` for uploading assets and advancing the stable distribution branch. CI candidates do not publish or sign releases.
+
+The Rust verifier embeds a reviewed snapshot of Sigstore's production trust root. When Sigstore rotates signing infrastructure, refresh that public root from the authenticated Sigstore TUF repository and run the verifier interoperability tests before cutting a new release. [Pinned production trust source](https://github.com/sigstore/root-signing/blob/92988b212293232e4821a54d5dcf89029d80ad4b/targets/trusted_root.json)
 
 ```sh
-python3 scripts/package_release.py --tag v0.2.0 --out target/dist
+python3 scripts/package_release.py --candidate --out target/dist
+python3 -B scripts/test_release_manifests.py
+cargo test --locked --bin gondra self_update::tests
 ```

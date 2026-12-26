@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -44,6 +46,9 @@ def main():
 
     args.out.mkdir(parents=True, exist_ok=True)
     base = args.out / f"gondra-{tag}-{target}"
+    # The updater consumes the verified standalone executable. Package managers
+    # install the corresponding archive, which includes the license and README.
+    shutil.copy2(binary, Path(f"{base}.exe") if windows else base)
     files = [binary, ROOT / "LICENSE", ROOT / "README.md"]
     if windows:
         archive = Path(f"{base}.zip")
@@ -60,7 +65,7 @@ def main():
                 info.uname = info.gname = ""
                 with path.open("rb") as payload:
                     bundle.addfile(info, payload)
-    with tempfile.TemporaryDirectory() as extracted:
+    with tempfile.TemporaryDirectory(prefix="gondra release smoke ") as extracted:
         if windows:
             with zipfile.ZipFile(archive) as bundle:
                 bundle.extractall(extracted)
@@ -72,6 +77,22 @@ def main():
         result = json.loads(output(str(installed), "--json", "validate", str(source)))
         if not result["ok"] or result["data"]["models"] != 4:
             sys.exit("packaged CLI could not validate the four-model example")
+        project = Path(extracted) / "Project With Spaces"
+        safe_env = os.environ.copy()
+        for key in ("GONDRA_CONFIG", "GONDRA_ENV", "GONDRA_REGISTRY", "GONDRA_REGISTRY_KEY", "DATABASE_URL"):
+            safe_env.pop(key, None)
+        safe_env.update(GONDRA_NO_UPDATE_NOTICES="1", GOWORK="off", GOPROXY="off")
+        cli = str(installed)
+        def smoke(directory, *args):
+            result = subprocess.check_output([cli, "--non-interactive", "--json", *args], cwd=directory, env=safe_env, text=True)
+            if not json.loads(result)["ok"]:
+                sys.exit(f"packaged CLI failed {args[0]}")
+        smoke(extracted, "init", str(project), "--module", "example.com/release-smoke")
+        for args in [("doctor",), ("validate",), ("plugin", "add", "@gondra/generator-openapi", "--offline"), ("generate",)]:
+            smoke(project, *args)
+        outputs = list(project.rglob("gondra-plugin.gondra.generator-openapi.openapi.json"))
+        if len(outputs) != 1 or not json.loads(outputs[0].read_text(encoding="utf-8")).get("openapi"):
+            sys.exit("packaged CLI did not generate its bundled OpenAPI output")
     print(archive)
 
 

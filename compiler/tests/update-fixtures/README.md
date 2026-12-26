@@ -1,0 +1,1 @@
+`cosign-v3-blob.txt` and `cosign-v3-blob.sigstore.json` are public interoperability fixtures from the Apache-2.0-licensed `sigstore-verify` 0.18.0 crate (`test_data/bundles`). They exercise production Fulcio, CT, timestamp and Rekor verification against the artifact's original certificate identity. Gondra release verification requires the Gondra GitHub Actions workflow identity.
