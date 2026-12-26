@@ -88,15 +88,7 @@ textarea:focus-visible {
   color: #c4cee5;
 }
 .mark {
-  width: 21px;
-  height: 23px;
-  display: inline-block;
-  background: repeating-linear-gradient(
-    0deg,
-    #b3bafc 0 4px,
-    transparent 4px 8px
-  );
-  transform: skewY(-16deg);
+  flex: none;
   margin-right: 0.35rem;
 }
 .top nav {

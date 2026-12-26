@@ -179,6 +179,12 @@ pub fn serve(env: &str, port: u16, write: bool, as_json: bool) -> Result<()> {
                 "text/css; charset=utf-8",
                 include_bytes!("studio/studio.css").to_vec(),
             ),
+            (&Method::Get, "/gondra-mark.png") => send(
+                req,
+                200,
+                "image/png",
+                include_bytes!("studio/gondra-mark.png").to_vec(),
+            ),
             (&Method::Post, "/api") => {
                 match api(&mut req, &mut client, &bearer, env, write, &origin) {
                     Ok(body) => send(req, 200, "application/json", body),
