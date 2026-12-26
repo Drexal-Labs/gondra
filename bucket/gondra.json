@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "description": "Schema-first PostgreSQL toolkit for Go",
+  "homepage": "https://github.com/Drexal-Labs/gondra",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Drexal-Labs/gondra/releases/download/v0.2.0/gondra-v0.2.0-x86_64-pc-windows-msvc.zip",
+      "hash": "3d02219143bbe289295cecf75503492c188c55b8996a20952d6932e8f1ddf8bf"
+    },
+    "arm64": {
+      "url": "https://github.com/Drexal-Labs/gondra/releases/download/v0.2.0/gondra-v0.2.0-aarch64-pc-windows-msvc.zip",
+      "hash": "f5197ba0de330f3c0d9cd8e2166bf0839be705492c1c15cbbdb8a447895ba8e5"
+    }
+  },
+  "bin": "gondra.exe"
+}
