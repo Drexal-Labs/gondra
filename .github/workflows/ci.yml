@@ -1,0 +1,24 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --workspace
+      - run: cargo run --locked -- generate --schema examples/basic/schema.gondra
+      - run: cargo run --locked -- generate --schema examples/blog/schema.gondra
+      - run: git diff --exit-code -- examples/basic/db examples/blog/db
+      - run: go test -race ./...
+      - run: go test ./benchmarks -run '^$' -bench . -benchtime=1x
+      - run: go test -run '^$' -bench . -benchtime=1x
+        working-directory: benchmarks/comparison

@@ -1,0 +1,32 @@
+{
+  "target": {
+    "enums": {},
+    "tables": {
+      "user": {
+        "columns": {
+          "email": {
+            "ty": "text",
+            "required": true,
+            "default": null
+          },
+          "id": {
+            "ty": "uuid",
+            "required": true,
+            "default": "gen_random_uuid()"
+          },
+          "name": {
+            "ty": "text",
+            "required": false,
+            "default": null
+          }
+        },
+        "constraints": {
+          "user_email_key": "UNIQUE (email)",
+          "user_pkey": "PRIMARY KEY (id)"
+        },
+        "indexes": {}
+      }
+    }
+  },
+  "sql_sha256": "2c149b70c54454ac308fac349812b93869a4960b69d51ee657f0a6051012dd3e"
+}

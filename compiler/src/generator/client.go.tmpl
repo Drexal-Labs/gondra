@@ -1,0 +1,31 @@
+
+// Open connects using the schema datasource environment variable or an explicit URL.
+func Open(ctx context.Context, databaseURL ...string) (*Client, error) {
+    url := os.Getenv(datasourceEnv)
+    switch len(databaseURL) {
+    case 0:
+    case 1:
+        url = databaseURL[0]
+    default:
+        return nil, fmt.Errorf("Open accepts at most one database URL")
+    }
+    if url == "" {
+        return nil, fmt.Errorf("supply a database URL or set %s", datasourceEnv)
+    }
+    pool, err := rt.Open(ctx, url/*ENUM_TYPES*/)
+    if err != nil { return nil, err }
+    client := New(pool)
+    client.closePool = pool.Close
+    return client, nil
+}
+
+// Close releases the connection pool created by Open.
+func (c *Client) Close() {
+    if c.closePool != nil { c.closePool() }
+}
+
+
+// Transaction commits when fn succeeds and rolls back when it returns an error or panics.
+func (c *Client) Transaction(ctx context.Context, fn func(*Client) error) error {
+    return rt.WithTx(ctx, c.executor, func(executor rt.Executor) error { return fn(New(executor)) })
+}

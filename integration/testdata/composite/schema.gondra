@@ -1,0 +1,15 @@
+enum Role { MEMBER ADMIN }
+model Account {
+ id UUID @id @default(uuid())
+ tenant Int
+ email String
+ roles Role[]
+ entries Entry[]
+ @@unique([tenant,email])
+}
+model Entry {
+ id UUID @id @default(uuid())
+ tenant Int
+ ownerEmail String
+ owner Account @relation(fields:[tenant,ownerEmail],references:[tenant,email])
+}

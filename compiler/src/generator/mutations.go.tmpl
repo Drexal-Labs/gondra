@@ -1,0 +1,48 @@
+
+type «MODEL»Update struct {
+    changes«MODEL»
+    executor rt.Executor
+    filters []rt.Predicate
+}
+
+type «MODEL»UpdateMany struct {
+    changes«MODEL»
+    executor rt.Executor
+    filters []rt.Predicate
+}
+
+func (m *«MODEL»Client) Update(id «IDTYPE») *«MODEL»Update {
+    return &«MODEL»Update{executor:m.executor, filters:[]rt.Predicate{{Column:«PRIMARY», Op:"=", Value:id}}}
+}
+
+func (m *«MODEL»Client) UpdateMany(filters ...«MODEL»Predicate) *«MODEL»UpdateMany {
+    return &«MODEL»UpdateMany{executor:m.executor, filters:predicates«MODEL»(filters)}
+}
+
+func (b *«MODEL»Update) Save(ctx context.Context) (*«MODEL», error) {
+    columns, values := b.columns()
+    sql, args, err := rt.Update(«TABLE», «COLUMNS», columns, values, b.filters)
+    if err != nil { return nil, err }
+    return scan«MODEL»(b.executor.QueryRow(ctx, sql, args...))
+}
+
+func (b *«MODEL»UpdateMany) Save(ctx context.Context) (int64, error) {
+    columns, values := b.columns()
+    sql, args, err := rt.Update(«TABLE», "", columns, values, b.filters)
+    if err != nil { return 0, err }
+    tag, err := b.executor.Exec(ctx, sql, args...)
+    return tag.RowsAffected(), rt.Translate(err)
+}
+
+func (m *«MODEL»Client) Delete(ctx context.Context, id «IDTYPE») (*«MODEL», error) {
+    sql, args, err := rt.Delete(«TABLE», «COLUMNS», []rt.Predicate{{Column:«PRIMARY», Op:"=", Value:id}})
+    if err != nil { return nil, err }
+    return scan«MODEL»(m.executor.QueryRow(ctx, sql, args...))
+}
+
+func (m *«MODEL»Client) DeleteMany(ctx context.Context, filters ...«MODEL»Predicate) (int64,error) {
+    sql, args, err := rt.Delete(«TABLE», "", predicates«MODEL»(filters))
+    if err != nil { return 0, err }
+    tag, err := m.executor.Exec(ctx,sql,args...)
+    return tag.RowsAffected(), rt.Translate(err)
+}

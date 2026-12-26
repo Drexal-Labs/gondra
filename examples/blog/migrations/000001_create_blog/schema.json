@@ -1,0 +1,91 @@
+{
+  "target": {
+    "enums": {
+      "role": [
+        "MEMBER",
+        "ADMIN"
+      ]
+    },
+    "tables": {
+      "post": {
+        "columns": {
+          "author_id": {
+            "ty": "uuid",
+            "required": true,
+            "default": null
+          },
+          "id": {
+            "ty": "uuid",
+            "required": true,
+            "default": "gen_random_uuid()"
+          },
+          "metadata": {
+            "ty": "jsonb",
+            "required": false,
+            "default": null
+          },
+          "price": {
+            "ty": "numeric",
+            "required": false,
+            "default": null
+          },
+          "published": {
+            "ty": "boolean",
+            "required": true,
+            "default": "false"
+          },
+          "tags": {
+            "ty": "text[]",
+            "required": true,
+            "default": null
+          },
+          "title": {
+            "ty": "text",
+            "required": true,
+            "default": null
+          }
+        },
+        "constraints": {
+          "post_author_fkey": "FOREIGN KEY (author_id) REFERENCES \"user\"(id)",
+          "post_pkey": "PRIMARY KEY (id)"
+        },
+        "indexes": {
+          "post_author_id_published_idx": {
+            "unique": false,
+            "definition": "btree (author_id, published)"
+          }
+        }
+      },
+      "user": {
+        "columns": {
+          "email": {
+            "ty": "text",
+            "required": true,
+            "default": null
+          },
+          "id": {
+            "ty": "uuid",
+            "required": true,
+            "default": "gen_random_uuid()"
+          },
+          "name": {
+            "ty": "text",
+            "required": false,
+            "default": null
+          },
+          "role": {
+            "ty": "role",
+            "required": true,
+            "default": "'MEMBER'::role"
+          }
+        },
+        "constraints": {
+          "user_email_key": "UNIQUE (email)",
+          "user_pkey": "PRIMARY KEY (id)"
+        },
+        "indexes": {}
+      }
+    }
+  },
+  "sql_sha256": "d72c74ca82475e34c989adcdd726a18bf57b279f489336f91ba2b15688db5c97"
+}
