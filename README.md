@@ -1,116 +1,121 @@
 # Gondra
 
-Gondra generates a typed Go client and PostgreSQL DDL from a declarative schema. The Rust compiler runs during development. The application uses the generated Go package and a small pgxpool runtime.
+[![Go 1.25 or later](https://img.shields.io/badge/Go-1.25%2B-007D9C?logo=go&logoColor=white)](go.mod)
+[![MIT license](https://img.shields.io/badge/License-MIT-3B755F)](LICENSE)
 
-## Try the example
+Gondra is a schema-first PostgreSQL toolkit for Go. Define your models in a `.gondra` file, generate a typed client, and commit the SQL migrations alongside your code. The CLI is written in Rust. Your application imports the generated Go package and talks to PostgreSQL through pgxpool.
 
-Install Go 1.25 or later and Docker for the example. Use the [standalone CLI](docs/production.md) when release binaries are available. To build from the checkout, install stable Rust and run `cargo install --locked --path compiler`. From the repository root, generate the example client.
+[Quickstart](#quickstart) · [Examples](examples) · [Documentation](#documentation) · [Contributing](#contributing)
+
+## From schema to Go
+
+Declaring `email` as unique gives the generated Go client a `ByEmail` method.
+
+```text
+model User {
+  id    UUID    @id @default(uuid())
+  email String  @unique
+  name  String?
+}
+```
+
+```go
+func findUser(ctx context.Context, client *db.Client, email string) (*db.User, error) {
+	return client.User.FindUnique().ByEmail(ctx, email)
+}
+```
+
+The client also supports typed filters, eager loading, nested writes, and transactions. [Blog schema](examples/blog/schema.gondra) · [Go client guide](docs/client.md)
+
+## Quickstart
+
+Build the CLI from source with stable Rust and Go 1.25 or later. On Linux, install a C toolchain, CMake, pkg-config, and the OpenSSL development headers. You can validate a schema and generate its Go client before starting PostgreSQL.
 
 ```sh
+git clone https://github.com/Drexal-Labs/gondra.git
+cd gondra
+cargo install --locked --path compiler
 gondra validate --schema examples/basic/schema.gondra
 gondra generate --schema examples/basic/schema.gondra
 ```
 
-Start a fresh local PostgreSQL database for the example.
+The generated client and SQL schema are in `examples/basic/db/`. To try them, set `DATABASE_URL` to a fresh local PostgreSQL database, or start one with Docker.
+
+<details>
+<summary>Start PostgreSQL 17 with Docker</summary>
 
 ```sh
-docker run --name gondra-example --rm -d -p 127.0.0.1:55432:5432 \
-  -e POSTGRES_USER=gondra -e POSTGRES_PASSWORD=gondra -e POSTGRES_DB=gondra \
-  postgres:17-alpine
-until docker exec gondra-example pg_isready -U gondra >/dev/null; do sleep 1; done
-export DATABASE_URL='postgresql://gondra:gondra@127.0.0.1:55432/gondra?sslmode=disable'
+db_container=$(docker run --rm -d -p 127.0.0.1::5432 \
+  -e POSTGRES_PASSWORD=gondra postgres:17-alpine)
+until docker exec "$db_container" pg_isready -h 127.0.0.1 -U postgres >/dev/null; do sleep 1; done
+db_addr=$(docker port "$db_container" 5432/tcp)
+export DATABASE_URL="postgresql://postgres:gondra@${db_addr}/postgres?sslmode=disable"
+```
+
+Run `docker stop "$db_container"` when you're done.
+
+</details>
+
+Apply the example migration and run the demo from the repository root.
+
+```sh
 gondra migrate deploy --schema examples/basic/schema.gondra
 go run ./examples/basic/demo
 ```
 
-The demo creates a user and reads it back by email. Its output includes the UUID assigned by PostgreSQL. Run `docker stop gondra-example` to discard the example database.
+The demo inserts a user, reads it back by email, and prints the UUID assigned by PostgreSQL. To browse that row, run `gondra studio --config examples/basic/gondra.toml` and open the local session link. [Demo source](examples/basic/demo/main.go) · [Studio guide](docs/studio.md)
 
-```go
-saved, err := client.User.Create().SetEmail("philip@example.com").SetName("Philip").Save(ctx)
-if err != nil {
-    return err
-}
-found, err := client.User.FindUnique().ByID(ctx, saved.ID)
-```
+## Start your own project
 
-The generated Go package and SQL live in the adjacent `db/` directory. The `--schema` and `--out` options override those paths.
-
-## Start a new Go project
-
-The standalone CLI needs Go 1.25 or later to build application code. The [installation guide](docs/production.md) covers binary installs and releases. To build an unpublished revision, use `cargo install --locked --path compiler` from the checkout.
+From the repository root, scaffold a sibling Go module. The `replace` directive tells Go to use the runtime from the same checkout as your source-built CLI.
 
 ```sh
-gondra init library --module example.com/library --non-interactive
-cd library
-gondra validate
-gondra generate
+gondra init ../library --module example.com/library --non-interactive
+cd ../library
+go mod edit -replace "github.com/Drexal-Labs/gondra=../gondra"
+gondra install --tidy
 ```
 
-Initialization creates the Go module, config, schema, migrations directory, generated client, seed and a small application in `cmd/example`. For development against an unpublished revision, point Go at your local source checkout before resolving dependencies.
+Edit `schema/schema.gondra`, then run `gondra dev` to regenerate the client as you work. With `DATABASE_URL` pointing at a fresh database for **this project**, run `gondra migrate dev --name initial` and `gondra db seed`. Commit the generated client and migrations with your schema changes. [Project configuration](docs/configuration.md)
 
-```sh
-go mod edit -replace "github.com/Drexal-Labs/gondra=/absolute/path/to/gondra"
-```
+<details>
+<summary>Common CLI commands</summary>
 
-Run `gondra install --tidy` to resolve the generated client dependencies for either installation.
-
-Point `DATABASE_URL` at a fresh application database, then run the first migration and seed. The starter seed upserts a user through your own generated client.
-
-```sh
-gondra migrate dev --name initial
-gondra db seed
-gondra studio
-```
-
-Open the local session link printed by Studio to browse the new record, inspect its schema and see the applied migration. `gondra studio --write` enables confirmed editing on a development database.
-
-## CLI workflows
-
-| Command | Behavior |
+| Task | Command |
 | --- | --- |
-| `gondra dev` | Validate and regenerate on schema edits in a terminal. Use `--once` for one pass or `--watch` to watch in a script. |
-| `gondra doctor --database` | Check the module, formatter, schema and PostgreSQL connection. Omit `--database` to run offline. |
-| `gondra add example.com/module@v1.2.3`, `gondra remove example.com/module` | Add or remove one module using the Go toolchain. |
-| `gondra install`, `gondra list` | Download dependencies or list the resolved Go graph. Pass `install --tidy` to reconcile imports with `go.mod` first. |
-| `gondra update [MODULE...]` | Update the selected modules, or all direct requirements if none are named. |
-| `gondra update --cli --check` | Check the official release channel. Omit `--check` to verify and install. Use `--to VERSION` to select a release. |
-| `gondra db inspect`, `gondra db connect` | Print the live catalog or start a SQL session. `db connect --command 'select 1'` also works in CI. |
-| `gondra db reset --force` | Reset the managed database and replay its migrations. Add `--seed` to run the project seed. |
-| `gondra plugin add @gondra/generator-openapi` | Install the signed bundled OpenAPI generator. Run `gondra generate` to write its output. See the [plugin guide](docs/plugins.md). |
-| `gondra completion bash` | Print a completion script. Bash, Zsh, Fish, PowerShell and Elvish are supported. |
+| Check the project and its PostgreSQL connection | `gondra doctor --database` |
+| Preview schema changes | `gondra migrate diff` |
+| Apply committed migrations in CI | `gondra migrate deploy --non-interactive` |
+| Inspect the database or open a SQL session | `gondra db inspect` · `gondra db connect` |
+| Manage Go dependencies | `gondra add <module>` · `gondra remove <module>` · `gondra list` |
+| Check for a signed CLI release | `gondra update --cli --check` |
+| Install the bundled OpenAPI generator | `gondra plugin add @gondra/generator-openapi --offline` |
+| Generate shell completions | `gondra completion bash` |
 
-`gondra list` uses the active Go workspace. Commands that change dependencies operate on the nearest module with `GOWORK=off`, so they use that module’s `go.mod` replacements and keep the edit scoped to one application. Go’s proxy, checksum, and authentication settings apply. They report changes to direct and indirect requirements. A failed resolution leaves the module files intact. `--json` returns machine-readable results, `--quiet` suppresses status messages, and `--non-interactive` disables prompts.
+Use `gondra --help` for the full command list and `--json` for machine-readable results. `gondra update` updates project dependencies. `gondra update --cli` updates the executable from a signed release.
 
-## Evolving a schema
+</details>
 
-Edit the schema, preview its PostgreSQL changes, then create a migration on your development database. Commit the resulting migration directory and the regenerated Go client together.
+## Documentation
 
-```sh
-gondra migrate diff --schema examples/basic/schema.gondra
-gondra migrate dev --schema examples/basic/schema.gondra --name add_field
-gondra generate --schema examples/basic/schema.gondra
-```
+| Topic | Guides |
+| --- | --- |
+| Models, queries, and relations | [Schema language](docs/grammar.md) · [Client API](docs/api.md) · [Multi-model example](examples/vision/schema.gondra) |
+| Database workflows | [Migrations and drift detection](docs/migrations.md) · [Configuration and seeds](docs/configuration.md) · [Studio](docs/studio.md) |
+| Operating Gondra | [Installation and deployment](docs/production.md) · [Logging, metrics, and tracing](docs/observability.md) · [Plugins](docs/plugins.md) |
+| Project internals | [Architecture](ARCHITECTURE.md) · [Benchmarks](benchmarks/README.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) |
 
-The [blog example](examples/blog/schema.gondra) includes foreign keys, an enum, an array, JSONB, a decimal and a composite index. The [Go client guide](docs/client.md) covers filtering, mutations, transactions and relationship loading. The [migration guide](docs/migrations.md) covers deploys, schema drift and recovery.
+## Contributing
 
-## Verification
+Bug reports are welcome. Include the smallest schema or command that reproduces the problem and the output of `gondra version`. [Open an issue](https://github.com/Drexal-Labs/gondra/issues)
+
+For code changes, run the Rust tests and the Go race suite. The database integration tests start disposable PostgreSQL containers using Docker. [Contribution guide](CONTRIBUTING.md) · [Testing guide](TESTING.md)
 
 ```sh
 cargo test --locked --workspace
 go test -race ./...
-go test ./benchmarks -run '^$' -bench . -benchmem -count=10
 ```
 
-Integration tests and benchmarks start disposable PostgreSQL containers. The lookup benchmark exercises the generated client and raw pgx on the same pool, schema, data and connection settings. Use `benchstat` on repeated runs before drawing performance conclusions.
+## License
 
-The [benchmark guide](benchmarks/README.md) includes the separate comparison module for sqlc, Ent, GORM and Bun.
-
-## Guides
-
-- [Schema grammar, types and physical mappings](docs/grammar.md)
-- [Product-vision example](examples/vision/schema.gondra) and [generated client API](docs/api.md)
-- [Configuration and Go seeds](docs/configuration.md)
-- [Studio records, schema map and query activity](docs/studio.md)
-- [Structured monitoring and OpenTelemetry](docs/observability.md)
-- [Production deployment and troubleshooting](docs/production.md)
-- [Architecture](ARCHITECTURE.md), [roadmap](ROADMAP.md), [verification](TESTING.md), [contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md)
+Gondra is distributed under the [MIT License](LICENSE).
