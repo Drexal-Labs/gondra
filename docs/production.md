@@ -87,7 +87,7 @@ For data loss or an incompatible application/schema combination, restore to a se
 
 ## Release packaging
 
-Publishing a GitHub release with a `v` tag runs the release workflow on native Linux, macOS and Windows runners. It verifies the tag against `compiler/Cargo.toml`, builds with the locked dependencies, runs the executable's version command, and attaches three archives plus `SHA256SUMS`. The publishing job needs permission to upload assets to that release. A local package can be checked without publishing:
+Pull requests that change the CLI manifest or release packaging build candidate archives on native Linux, macOS and Windows runners. Each runner extracts its archive and validates the four-model example with the packaged CLI. Publishing a GitHub release with a `v` tag runs the same packaging jobs and then attaches the release assets. It verifies the tag against `compiler/Cargo.toml`, builds with the locked dependencies, runs the executable's version command, and attaches three archives plus `SHA256SUMS`. The publishing job needs permission to upload assets to that release. A local package can be checked without publishing:
 
 ```sh
 python3 scripts/package_release.py --tag v0.2.0 --out target/dist

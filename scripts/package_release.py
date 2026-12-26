@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 
@@ -19,14 +20,17 @@ def output(*command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True, help="published release tag, e.g. v0.2.0")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--tag", help="published release tag, e.g. v0.2.0")
+    mode.add_argument("--candidate", action="store_true", help="verify an archive for the current manifest version")
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "dist")
     args = parser.parse_args()
 
     metadata = json.loads(output("cargo", "metadata", "--locked", "--format-version=1", "--no-deps"))
     package = next(pkg for pkg in metadata["packages"] if pkg["name"] == "gondra")
     version = package["version"]
-    if args.tag != f"v{version}":
+    tag = f"v{version}" if args.candidate else args.tag
+    if tag != f"v{version}":
         parser.error(f"release tag must match the CLI manifest version v{version}")
 
     rust_info = output("rustc", "-vV").splitlines()
@@ -39,7 +43,7 @@ def main():
         sys.exit("compiled executable does not report the manifest version")
 
     args.out.mkdir(parents=True, exist_ok=True)
-    base = args.out / f"gondra-{args.tag}-{target}"
+    base = args.out / f"gondra-{tag}-{target}"
     files = [binary, ROOT / "LICENSE", ROOT / "README.md"]
     if windows:
         archive = Path(f"{base}.zip")
@@ -56,6 +60,18 @@ def main():
                 info.uname = info.gname = ""
                 with path.open("rb") as payload:
                     bundle.addfile(info, payload)
+    with tempfile.TemporaryDirectory() as extracted:
+        if windows:
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(extracted)
+        else:
+            with tarfile.open(archive) as bundle:
+                bundle.extractall(extracted, filter="data")
+        installed = Path(extracted) / name
+        source = ROOT / "examples" / "vision" / "schema.gondra"
+        result = json.loads(output(str(installed), "--json", "validate", str(source)))
+        if not result["ok"] or result["data"]["models"] != 4:
+            sys.exit("packaged CLI could not validate the four-model example")
     print(archive)
 
 
