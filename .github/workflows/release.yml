@@ -1,0 +1,61 @@
+name: Package CLI release
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: package-release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+jobs:
+  package:
+    if: startsWith(github.event.release.tag_name, 'v')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check the tag, build and smoke-test the native CLI
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python scripts/package_release.py --tag "$RELEASE_TAG" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gondra-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+  assets:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gondra-*
+          merge-multiple: true
+          path: dist
+      - name: Check and attach the three archives and checksum list
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(gondra-*.tar.gz gondra-*.zip)
+          [[ ${#archives[@]} -eq 3 ]]
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release upload "$RELEASE_TAG" "${archives[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$RELEASE_TAG" SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"

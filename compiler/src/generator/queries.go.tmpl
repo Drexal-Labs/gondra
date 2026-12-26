@@ -2,6 +2,8 @@
 type «MODEL»Query struct {
     executor rt.Executor
     query rt.Query
+    fields []rt.Field[«MODEL»]
+    includes []func(context.Context,...*«MODEL») error
 }
 
 // Query builds a SELECT for «MODEL» rows.
@@ -34,9 +36,26 @@ func (q *«MODEL»Query) Offset(n int) *«MODEL»Query { q.query.Offset = &n; re
 
 func (q *«MODEL»Query) sql(first bool) (string, []any, error) {
     options := q.query
-    if len(options.Orders) == 0 { options.Orders = []rt.Order{{Column: «PRIMARY»}} }
+    if len(q.fields)>0 && len(q.includes)>0 {return "",nil,fmt.Errorf("selecting a partial model cannot load relations")}
+    projection,err:=rt.Projection(q.fields,«COLUMNS»)
+    if err!=nil {return "",nil,err}
+    if len(options.Orders) == 0 && !(options.Distinct && len(q.fields)>0) { options.Orders = []rt.Order{«PRIMARY_ORDERS»} }
     if first && (options.Limit == nil || *options.Limit > 1) { n := 1; options.Limit = &n }
-    return rt.Select(«TABLE», «COLUMNS», options)
+    return rt.Select(«TABLE», projection, options)
+}
+
+// SQL returns the parameterized SELECT and its bound values.
+func (q *«MODEL»Query) SQL()(string,[]any,error){return q.sql(false)}
+
+// AllWithTotal reads the page and count from the same PostgreSQL statement snapshot.
+func (q *«MODEL»Query) AllWithTotal(ctx context.Context)([]*«MODEL»,int64,error){
+    if len(q.fields)>0 && len(q.includes)>0{return nil,0,fmt.Errorf("selecting a partial model cannot load relations")}
+    options:=q.query
+    if len(options.Orders)==0 && !(options.Distinct && len(q.fields)>0){options.Orders=[]rt.Order{«PRIMARY_ORDERS»}}
+    result,total,err:=rt.WindowPage(ctx,q.executor,«TABLE»,[]string{«COLUMN_LIST»},q.fields,options,scan«MODEL»)
+    if err!=nil{return nil,0,err}
+    for _,load:=range q.includes{if err:=load(ctx,result...);err!=nil{return nil,0,err}}
+    return result,total,nil
 }
 
 func (q *«MODEL»Query) All(ctx context.Context) ([]*«MODEL», error) {
@@ -47,23 +66,33 @@ func (q *«MODEL»Query) All(ctx context.Context) ([]*«MODEL», error) {
     defer rows.Close()
     result := make([]*«MODEL», 0)
     for rows.Next() {
-        row, err := scan«MODEL»(rows)
+        row, err := rt.ScanSelected(rows,q.fields,scan«MODEL»)
         if err != nil { return nil, err }
         result = append(result, row)
     }
-    return result, rt.Translate(rows.Err())
+    if err := rows.Err(); err!=nil {return nil,rt.Translate(err)}
+    rows.Close()
+    for _,load:=range q.includes{if err:=load(ctx,result...);err!=nil{return nil,err}}
+    return result,nil
 }
 
 func (q *«MODEL»Query) First(ctx context.Context) (*«MODEL», error) {
     sql, args, err := q.sql(true)
     if err != nil { return nil, err }
-    return scan«MODEL»(q.executor.QueryRow(ctx, sql, args...))
+    result,err:=rt.ScanSelected(q.executor.QueryRow(ctx,sql,args...),q.fields,scan«MODEL»)
+    if err!=nil{return nil,err}
+    for _,load:=range q.includes{if err:=load(ctx,result);err!=nil{return nil,err}}
+    return result,nil
 }
 
 // Count counts matching records before pagination.
 func (q *«MODEL»Query) Count(ctx context.Context) (int64,error) {
-    sql, args, err := rt.Select(«TABLE», "count(*)", rt.Query{Predicates:q.query.Predicates})
-    if err != nil { return 0, err }
+    if !q.query.Distinct{return rt.Scalar[int64](ctx,q.executor,«TABLE»,"count(*)",q.query.Predicates)}
+    columns,err:=rt.Projection(q.fields,«COLUMNS»)
+    if err!=nil{return 0,err}
+    sql,args,err:=rt.Select(«TABLE»,columns,rt.Query{Distinct:true,Predicates:q.query.Predicates})
+    if err!=nil{return 0,err}
+    sql="SELECT count(*) FROM ("+sql+") AS distinct_rows"
     var count int64
     err = q.executor.QueryRow(ctx,sql,args...).Scan(&count)
     return count, rt.Translate(err)

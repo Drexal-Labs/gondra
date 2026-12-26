@@ -26,6 +26,18 @@ When a migration fails, PostgreSQL rolls back its DDL and history entry. Previou
 
 Development previews and introspection create a short-lived scratch schema in a transaction so PostgreSQL can normalize types, constraints, indexes and defaults. The database role needs CREATE on the database for these commands. Deploy needs DDL permission on the managed schema. Status reads the catalog and history. The connection's TLS configuration uses the operating system trust store.
 
-Direct synchronization with `db push` omits migration history. For development databases that you also deploy from versioned migrations, use `migrate dev` to keep history and the catalog consistent. `db pull` validates its inferred schema against a regenerated catalog and reports unsupported constructs. The current language covers single-column primary keys, composite unique indexes, PostgreSQL enums and scalar arrays. Existing views, partitions, triggers, generated columns and several PostgreSQL-specific DDL features require manual management outside the managed schema.
+Direct synchronization with `db push` omits migration history. For development databases that you also deploy from versioned migrations, use `migrate dev` to keep history and the catalog consistent. `db pull` validates its inferred schema against a regenerated catalog and reports unsupported constructs. The current language covers single-column and composite primary keys, Boolean partial indexes, composite unique indexes, PostgreSQL enums and scalar arrays. Existing views, partitions, triggers, generated columns and several PostgreSQL-specific DDL features require manual management outside the managed schema.
 
 PostgreSQL requires a new enum label to be committed before it can be used as a default or stored in a row. Add the label and use it in separate migrations. Removing or reordering enum labels requires an explicit data migration.
+
+## History, comparison and manual recovery
+
+`gondra migrate history` lists the database’s committed versions with UTC application times and checksums. `migrate diff --from history --to schema` compares the final local migration snapshot with the declared schema. `database`, `schema` and `history` can be used as either endpoint. Diff only prints SQL.
+
+For a manually applied next migration, run `gondra migrate resolve --applied 000002_name`. To record a manually reverted last version, use `--rolled-back 000002_name`. Resolution checks the contiguous checksummed version history and compares the live PostgreSQL catalog with the requested boundary. It only updates the migration ledger. Verify any manual data changes separately before recording a resolution.
+
+Pull reconstructs physical table and column mappings, composite primary keys, simple Boolean partial indexes and one-to-one inverse fields. Existing junction tables are emitted as explicit models, preserving their columns, composite keys, foreign keys and indexes. Client-only settings such as the generator output directory or automatic update timestamps are supplied in application schemas.
+
+`gondra migrate rollback 000002_name` reverses the latest applied version in one transaction, verifies the preceding catalog, and removes the ledger record. The forward migration remains pending for redeployment. The forward SQL must match Gondra’s generated migration and must have preserved previous column types and data. The inverse plan requires `--allow-destructive` if it drops any newly introduced data. PostgreSQL constraints can block rollback when subsequent data cannot satisfy an earlier version. Such failures leave the database and recorded history unchanged. Changes such as removing enum labels require manual recovery.
+
+The catalog cannot recover application-only generator settings or the intention behind an `@updatedAt` field. Pull to a separate file when maintaining an existing annotated schema and reconcile those client settings in source.

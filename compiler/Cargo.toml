@@ -1,6 +1,6 @@
 [package]
 name = "gondra"
-version = "0.1.0"
+version = "0.2.0"
 license-file = "../LICENSE"
 repository = "https://github.com/Drexal-Labs/gondra"
 readme = "../README.md"
@@ -11,13 +11,17 @@ description = "Gondra schema compiler and PostgreSQL toolkit CLI"
 ariadne = "0.6"
 chumsky = { version = "0.9.3", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
-postgres = "0.19"
+postgres = { version = "0.19", features = ["with-serde_json-1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
+
+toml = "0.8"
+tiny_http = "0.12"
+getrandom = "0.4"
 
 [dev-dependencies]
 insta = "1"

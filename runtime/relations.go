@@ -13,7 +13,7 @@ type Scanner interface{ Scan(...any) error }
 // LoadRelated joins the selected parents' keys to a target table. The ordinal
 // keeps SQL equality semantics for composite, nullable, and non-comparable Go
 // keys. Identifiers and type names are emitted by the compiler.
-func LoadRelated[T any](ctx context.Context, executor Executor, table, projection, primary string, columns, types []string, keys [][]any, scan func(Scanner, ...any) (*T, error)) ([][]*T, error) {
+func LoadRelated[T any](ctx context.Context, executor Executor, table, projection, primary string, columns, types []string, keys [][]any, scan func(Scanner, ...any) (*T, error), link ...Relation) ([][]*T, error) {
 	matches := make([][]*T, len(keys))
 	if len(columns) == 0 || len(columns) != len(types) || len(columns) > 65535 {
 		return nil, fmt.Errorf("invalid relation key shape")
@@ -22,7 +22,7 @@ func LoadRelated[T any](ctx context.Context, executor Executor, table, projectio
 	batchSize := 65535 / len(columns)
 	for start := 0; start < len(keys); start += batchSize {
 		batch := keys[start:min(start+batchSize, len(keys))]
-		sql, args, err := relationQuery(table, projection, primary, columns, types, batch)
+		sql, args, err := relationQuery(table, projection, primary, columns, types, batch, link...)
 		if err != nil {
 			return nil, err
 		}
@@ -47,9 +47,17 @@ func LoadRelated[T any](ctx context.Context, executor Executor, table, projectio
 	return matches, nil
 }
 
-func relationQuery(table, projection, primary string, columns, types []string, keys [][]any) (string, []any, error) {
+func relationQuery(table, projection, primary string, columns, types []string, keys [][]any, link ...Relation) (string, []any, error) {
 	var sql strings.Builder
-	sql.WriteString("SELECT " + projection + ", parents.i FROM " + table + " AS target JOIN (VALUES ")
+	sql.WriteString("SELECT " + projection + ", parents.i FROM " + table + " AS target")
+	keyTable := "target."
+	if len(link) > 0 && link[0].Join != "" {
+		r := link[0]
+		sql.WriteString(" JOIN " + r.Join + " AS links ON links." + r.JoinRemote + " = target." + r.Remote[0])
+		keyTable = "links."
+		columns = []string{r.JoinLocal}
+	}
+	sql.WriteString(" JOIN (VALUES ")
 	args := make([]any, 0, len(keys)*len(columns))
 	for index, key := range keys {
 		if len(key) != len(columns) {
@@ -74,7 +82,7 @@ func relationQuery(table, projection, primary string, columns, types []string, k
 		if i != 0 {
 			sql.WriteString(" AND ")
 		}
-		sql.WriteString("target." + column + " = parents.k" + strconv.Itoa(i))
+		sql.WriteString(keyTable + column + " = parents.k" + strconv.Itoa(i))
 	}
 	sql.WriteString(" ORDER BY parents.i, target." + primary)
 	return sql.String(), args, nil

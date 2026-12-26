@@ -34,7 +34,30 @@ if err != nil {
 found, err := client.User.FindUnique().ByID(ctx, saved.ID)
 ```
 
-In a new project, `gondra init` writes a starter `schema.gondra`. Run `gondra generate` to create the Go package and SQL in the adjacent `db/` directory. The `--schema` and `--out` options override those paths. The generated package imports `github.com/Drexal-Labs/gondra/runtime`. For development against a local checkout, point your application's Go module at the checkout with `go mod edit -replace github.com/Drexal-Labs/gondra=/absolute/path/to/gondra`, then run `go mod tidy`.
+The generated Go package and SQL live in the adjacent `db/` directory. The `--schema` and `--out` options override those paths.
+
+## Start a new Go project
+
+Set `GONDRA_CHECKOUT` to the absolute path of your Gondra checkout when testing an unpublished revision. From an empty application directory, initialize a Go module, scaffold Gondra, and generate the client.
+
+```sh
+go mod init example.com/library
+gondra init
+gondra validate
+gondra generate
+go mod edit -replace "github.com/Drexal-Labs/gondra=${GONDRA_CHECKOUT}"
+go mod tidy
+```
+
+Point `DATABASE_URL` at a fresh application database, then run the first migration and seed. The starter seed upserts a user through your own generated client.
+
+```sh
+gondra migrate dev --name initial
+gondra db seed
+gondra studio
+```
+
+Open the local session link printed by Studio to browse the new record, inspect its schema and see the applied migration. `gondra studio --write` enables confirmed editing on a development database.
 
 ## Evolving a schema
 
@@ -60,4 +83,12 @@ Integration tests and benchmarks start disposable PostgreSQL containers. The loo
 
 The [benchmark guide](benchmarks/README.md) includes the separate comparison module for sqlc, Ent, GORM and Bun.
 
-See the [schema grammar](docs/grammar.md) and [example schema](examples/basic/schema.gondra).
+## Guides
+
+- [Schema grammar, types and physical mappings](docs/grammar.md)
+- [Product-vision example](examples/vision/schema.gondra) and [generated client API](docs/api.md)
+- [Configuration and Go seeds](docs/configuration.md)
+- [Studio records, schema map and query activity](docs/studio.md)
+- [Structured monitoring and OpenTelemetry](docs/observability.md)
+- [Production deployment and troubleshooting](docs/production.md)
+- [Architecture](ARCHITECTURE.md), [roadmap](ROADMAP.md), [verification](TESTING.md), [contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md)

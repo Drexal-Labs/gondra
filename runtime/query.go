@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +24,7 @@ type Query struct {
 	Predicates    []Predicate
 	Orders        []Order
 	Limit, Offset *int
+	Distinct      bool
 }
 
 type statement struct {
@@ -37,26 +37,12 @@ func (s *statement) bind(value any) string {
 	return "$" + strconv.Itoa(len(s.args))
 }
 
-func (s *statement) where(predicates []Predicate) error {
-	for i, p := range predicates {
-		if i == 0 {
-			s.WriteString(" WHERE ")
-		} else {
-			s.WriteString(" AND ")
-		}
-		s.WriteString(p.Column)
-		switch p.Op {
-		case "=", "!=", "<>", "<", "<=", ">", ">=", "LIKE", "ILIKE":
-			s.WriteString(" " + p.Op + " " + s.bind(p.Value))
-		case "IN":
-			s.WriteString(" = ANY(" + s.bind(p.Value) + ")")
-		case "IS NULL", "IS NOT NULL":
-			s.WriteString(" " + p.Op)
-		default:
-			return fmt.Errorf("unknown PostgreSQL predicate operator %q", p.Op)
-		}
+func (s *statement) where(table string, predicates []Predicate) error {
+	if len(predicates) == 0 {
+		return nil
 	}
-	return nil
+	s.WriteString(" WHERE ")
+	return s.predicates(table, "", predicates, "AND", 0)
 }
 
 func (s *statement) returning(columns string) {
@@ -68,8 +54,12 @@ func (s *statement) returning(columns string) {
 // Select returns a parameterized SELECT and the ordered bind values.
 func Select(table, columns string, query Query) (string, []any, error) {
 	var s statement
-	s.WriteString("SELECT " + columns + " FROM " + table)
-	if err := s.where(query.Predicates); err != nil {
+	s.WriteString("SELECT ")
+	if query.Distinct {
+		s.WriteString("DISTINCT ")
+	}
+	s.WriteString(columns + " FROM " + table)
+	if err := s.where(table, query.Predicates); err != nil {
 		return "", nil, err
 	}
 	for i, order := range query.Orders {
@@ -100,8 +90,8 @@ func Select(table, columns string, query Query) (string, []any, error) {
 	return s.String(), s.args, nil
 }
 
-func Update(table, returning string, columns []string, values []any, predicates []Predicate) (string, []any, error) {
-	if len(columns) == 0 || len(columns) != len(values) {
+func Update(table, returning string, columns []string, values []any, predicates []Predicate, touched ...string) (string, []any, error) {
+	if (len(columns) == 0 && len(touched) == 0) || len(columns) != len(values) {
 		return "", nil, errors.New("update requires a value for each changed column")
 	}
 	var s statement
@@ -110,9 +100,28 @@ func Update(table, returning string, columns []string, values []any, predicates 
 		if i > 0 {
 			s.WriteString(", ")
 		}
-		s.WriteString(column + " = " + s.bind(values[i]))
+		s.WriteString(column + " = ")
+		if delta, ok := values[i].(Delta); ok {
+			op := " + "
+			if delta.Subtract {
+				op = " - "
+			}
+			s.WriteString(column + op + s.bind(delta.Value))
+		} else {
+			s.WriteString(s.bind(values[i]))
+		}
 	}
-	if err := s.where(predicates); err != nil {
+	assigned := len(columns)
+	for _, column := range touched {
+		if !slices.Contains(columns, column) {
+			if assigned > 0 {
+				s.WriteString(", ")
+			}
+			assigned++
+			s.WriteString(column + " = CURRENT_TIMESTAMP")
+		}
+	}
+	if err := s.where(table, predicates); err != nil {
 		return "", nil, err
 	}
 	s.returning(returning)
@@ -122,7 +131,7 @@ func Update(table, returning string, columns []string, values []any, predicates 
 func Delete(table, returning string, predicates []Predicate) (string, []any, error) {
 	var s statement
 	s.WriteString("DELETE FROM " + table)
-	if err := s.where(predicates); err != nil {
+	if err := s.where(table, predicates); err != nil {
 		return "", nil, err
 	}
 	s.returning(returning)
@@ -131,7 +140,7 @@ func Delete(table, returning string, predicates []Predicate) (string, []any, err
 
 // Upsert updates explicitly supplied non-key values on conflict. If the unique
 // column is the only input, PostgreSQL still returns the matching row via RETURNING.
-func Upsert(table, returning string, unique, columns []string) (string, error) {
+func Upsert(table, returning string, unique, columns []string, touched ...string) (string, error) {
 	if len(unique) == 0 {
 		return "", errors.New("upsert requires a unique field")
 	}
@@ -144,6 +153,11 @@ func Upsert(table, returning string, unique, columns []string) (string, error) {
 	for _, column := range columns {
 		if !slices.Contains(unique, column) {
 			updates = append(updates, column+" = EXCLUDED."+column)
+		}
+	}
+	for _, col := range touched {
+		if !slices.Contains(columns, col) {
+			updates = append(updates, col+" = CURRENT_TIMESTAMP")
 		}
 	}
 	if len(updates) == 0 {

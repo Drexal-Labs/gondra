@@ -84,6 +84,10 @@ fn parser() -> impl Parser<Token, Vec<Declaration>, Error = Simple<Token>> {
     ))
     .map_with_span(|value, span| Located { value, span });
     let setting = ident.then_ignore(sym('=')).then(value.clone());
+    let generator = keyword("generator")
+        .ignore_then(ident)
+        .then(setting.clone().repeated().delimited_by(sym('{'), sym('}')))
+        .map(|(name, settings)| Declaration::Generator(name, settings));
     let datasource = keyword("datasource")
         .ignore_then(ident)
         .then(setting.repeated().delimited_by(sym('{'), sym('}')))
@@ -92,13 +96,22 @@ fn parser() -> impl Parser<Token, Vec<Declaration>, Error = Simple<Token>> {
         .separated_by(sym(','))
         .at_least(1)
         .delimited_by(sym('['), sym(']'));
-    let named = ident
+    let keys = ident
         .then_ignore(sym(':'))
-        .then(names.clone())
+        .then(
+            names
+                .clone()
+                .map(Argument::Fields)
+                .or(ident.map(Argument::Action)),
+        )
         .separated_by(sym(','))
-        .at_least(1)
-        .map_with_span(|arguments, span| Located {
-            value: Value::Named(arguments),
+        .at_least(1);
+    let named = string
+        .then_ignore(sym(','))
+        .or_not()
+        .then(keys)
+        .map_with_span(|(label, arguments), span| Located {
+            value: Value::Named(label, arguments),
             span,
         });
     let attribute = sym('@')
@@ -108,8 +121,27 @@ fn parser() -> impl Parser<Token, Vec<Declaration>, Error = Simple<Token>> {
     let index = sym('@')
         .then(sym('@'))
         .ignore_then(ident)
-        .then(names.delimited_by(sym('('), sym(')')))
-        .map(|(name, fields)| Member::Index(name, fields));
+        .then(
+            names
+                .then(
+                    sym(',')
+                        .ignore_then(keyword("where"))
+                        .ignore_then(sym(':'))
+                        .ignore_then(ident)
+                        .or_not(),
+                )
+                .delimited_by(sym('('), sym(')')),
+        )
+        .map(|(name, (fields, predicate))| Member::Index(name, fields, predicate.map(|p| p.value)));
+    let mapping = sym('@')
+        .then(sym('@'))
+        .ignore_then(keyword("map"))
+        .ignore_then(
+            string
+                .map_with_span(|value, span| Located { value, span })
+                .delimited_by(sym('('), sym(')')),
+        )
+        .map(Member::Map);
     let suffix = sym('?')
         .to((true, false))
         .or(sym('[').then_ignore(sym(']')).to((false, true)))
@@ -131,7 +163,8 @@ fn parser() -> impl Parser<Token, Vec<Declaration>, Error = Simple<Token>> {
     let model = keyword("model")
         .ignore_then(ident)
         .then(
-            index
+            mapping
+                .or(index)
                 .or(field.map(Member::Field))
                 .repeated()
                 .delimited_by(sym('{'), sym('}')),
@@ -146,7 +179,7 @@ fn parser() -> impl Parser<Token, Vec<Declaration>, Error = Simple<Token>> {
                 .delimited_by(sym('{'), sym('}')),
         )
         .map(|(name, values)| Declaration::Enum(name, values));
-    choice((model, datasource, enumeration))
+    choice((model, datasource, enumeration, generator))
         .repeated()
         .then_ignore(end())
 }

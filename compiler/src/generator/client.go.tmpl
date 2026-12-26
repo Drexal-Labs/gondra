@@ -1,23 +1,32 @@
 
-// Open connects using the schema datasource environment variable or an explicit URL.
+// Open connects using datasource, project configuration, and an optional explicit URL.
 func Open(ctx context.Context, databaseURL ...string) (*Client, error) {
-    url := os.Getenv(datasourceEnv)
-    switch len(databaseURL) {
-    case 0:
-    case 1:
-        url = databaseURL[0]
-    default:
-        return nil, fmt.Errorf("Open accepts at most one database URL")
-    }
-    if url == "" {
-        return nil, fmt.Errorf("supply a database URL or set %s", datasourceEnv)
-    }
-    pool, err := rt.Open(ctx, url/*ENUM_TYPES*/)
+    if len(databaseURL) > 1 { return nil, fmt.Errorf("Open accepts at most one database URL") }
+    var url string
+    if len(databaseURL) == 1 { url=databaseURL[0] }
+    return openClient(ctx, url, nil)
+}
+
+// OpenWithOptions sets pool and telemetry options explicitly. An empty URL uses the project datasource.
+func OpenWithOptions(ctx context.Context, url string, options rt.Options) (*Client, error) {
+    return openClient(ctx, url, &options)
+}
+
+func openClient(ctx context.Context, url string, explicit *rt.Options) (*Client, error) {
+    url, options, err := rt.ConnectionSettings(datasourceEnv, url, explicit)
     if err != nil { return nil, err }
-    client := New(pool)
+    pool, err := rt.OpenPool(ctx, url, options/*ENUM_TYPES*/)
+    if err != nil { return nil, err }
+    client := New(rt.Observe(pool, options))
     client.closePool = pool.Close
     return client, nil
 }
+
+// Debug enables or disables structured, redacted logging for this client and its transactions.
+func (c *Client) Debug(enabled bool) { c.executor.(*rt.ObservedExecutor).Debug(enabled) }
+
+// Stats snapshots query and pool counters shared with this client's transactions.
+func (c *Client) Stats() rt.Stats { return c.executor.(*rt.ObservedExecutor).Stats() }
 
 // Close releases the connection pool created by Open.
 func (c *Client) Close() {

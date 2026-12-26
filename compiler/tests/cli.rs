@@ -41,3 +41,59 @@ fn init_validate_and_regenerate() {
         "handwritten"
     );
 }
+
+#[test]
+fn profiles_json_format_and_go_module_init() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("go.mod"), "module example.com/shop\n\ngo 1.25.0\n").unwrap();
+    success(cli(dir, &["init"]));
+    let seed = fs::read_to_string(dir.join("seed/main.go")).unwrap();
+    assert!(seed.contains("example.com/shop/db"));
+    assert!(dir.join("gondra.toml").is_file());
+    let project = r#"
+[paths]
+schema = "schema.gondra"
+client = "generated"
+[environments.test.paths]
+client = "test-client"
+[database]
+url = "${UNSET_OFFLINE_DATABASE}"
+"#;
+    fs::write(dir.join("gondra.toml"), project).unwrap();
+    let src="// Leading\nmodel Item{id Int @id // Key\n path String @default(\"left // right\") @@index([path])} // Table\n";
+    fs::write(dir.join("schema.gondra"), src).unwrap();
+    assert!(!cli(dir, &["format", "--check"]).status.success());
+    success(cli(dir, &["format"]));
+    let formatted = fs::read_to_string(dir.join("schema.gondra")).unwrap();
+    for text in [
+        "// Leading",
+        "// Key",
+        "// Table",
+        "left // right",
+        "  @@index([path])",
+    ] {
+        assert!(formatted.contains(text), "{formatted}")
+    }
+    success(cli(dir, &["format", "--check"]));
+    let result = cli(dir, &["--json", "--env", "test", "generate"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert!(dir.join("test-client/client.go").is_file());
+    let missing = cli(dir, &["--json", "validate", "absent.gondra"]);
+    assert!(!missing.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&missing.stdout).unwrap()["ok"],
+        false
+    );
+    let version = cli(dir, &["--json", "version"]);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&version.stdout).unwrap()["data"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+}

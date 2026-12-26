@@ -22,13 +22,48 @@ type Executor interface {
 
 // Open establishes a healthy pool whose ownership passes to the caller.
 func Open(ctx context.Context, url string, typeNames ...string) (*pgxpool.Pool, error) {
+	return OpenPool(ctx, url, Options{}, typeNames...)
+}
+
+// OpenPool applies explicit connection limits before establishing a healthy pool.
+func OpenPool(ctx context.Context, url string, options Options, typeNames ...string) (*pgxpool.Pool, error) {
+	if err := options.validate(); err != nil {
+		return nil, err
+	}
 	config, err := pgxpool.ParseConfig(url)
 	if err != nil {
-		return nil, fmt.Errorf("configure PostgreSQL: %w", err)
+		return nil, errors.New("invalid PostgreSQL connection configuration")
+	}
+	if options.MaxConns > 0 {
+		config.MaxConns = options.MaxConns
+	}
+	if options.MinConns > 0 {
+		config.MinConns = options.MinConns
+	}
+	if config.MinConns > config.MaxConns {
+		return nil, errors.New("minimum PostgreSQL connections exceeds pool maximum")
 	}
 	if len(typeNames) > 0 {
+		typeNames = append([]string(nil), typeNames...)
 		config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-			_, err := conn.LoadTypes(ctx, typeNames)
+			// PostgreSQL can truncate or rename an automatically created array type.
+			// Resolve its catalog name by OID instead of assuming an underscore prefix.
+			var arrays []string
+			err := conn.QueryRow(ctx, `SELECT ARRAY(
+                SELECT DISTINCT n.nspname || '.' || a.typname
+                FROM pg_catalog.pg_type t
+                JOIN pg_catalog.pg_type a ON a.oid = t.typarray
+                JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                WHERE t.typtype='e' AND (
+                    (pg_catalog.pg_type_is_visible(t.oid) AND t.typname = ANY($1::text[]))
+                    OR n.nspname || '.' || t.typname = ANY($1::text[]))
+            )`, typeNames).Scan(&arrays)
+			if err != nil {
+				return err
+			}
+			names := make([]string, 0, len(typeNames)+len(arrays))
+			names = append(names, typeNames...)
+			_, err = conn.LoadTypes(ctx, append(names, arrays...))
 			return err // LoadTypes registers the discovered types and their dependencies.
 		}
 	}
