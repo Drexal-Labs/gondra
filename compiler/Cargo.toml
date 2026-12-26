@@ -1,0 +1,24 @@
+[package]
+name = "gondra"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/Drexal-Labs/gondra"
+readme = "../README.md"
+edition = "2021"
+description = "Gondra schema compiler and PostgreSQL toolkit CLI"
+
+[dependencies]
+ariadne = "0.6"
+chumsky = { version = "0.9.3", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+postgres = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+
+[dev-dependencies]
+insta = "1"
+proptest = "1"

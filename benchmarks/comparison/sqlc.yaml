@@ -1,0 +1,20 @@
+version: '2'
+sql:
+  - engine: postgresql
+    schema: ../../examples/basic/db/schema.sql
+    queries: sqlc/query.sql
+    gen:
+      go:
+        package: sqlc
+        out: sqlc
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: ../../examples/blog/db/schema.sql
+    queries: sqlcblog/query.sql
+    gen:
+      go:
+        package: sqlcblog
+        out: sqlcblog
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

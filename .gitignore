@@ -1,0 +1,4 @@
+/target/
+/gondra
+**/.gondra.lock
+*.prof
