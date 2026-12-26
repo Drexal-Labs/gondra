@@ -1,10 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import subprocess
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
 from release_manifests import TARGETS, manifests
+from publish_stable_feed import publish
 
 
 class ManifestTests(unittest.TestCase):
@@ -32,6 +35,25 @@ class ManifestTests(unittest.TestCase):
             (directory / "gondra-v2.1.0-aarch64-apple-darwin").unlink()
             with self.assertRaises(FileNotFoundError):
                 manifests("v2.1.0", directory)
+
+    def test_concurrent_stable_releases_cannot_replace_a_newer_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            origin = directory / "origin.git"
+            subprocess.run(["git", "init", "--bare", "--quiet", str(origin)], check=True)
+            def push_feed(version):
+                clone = directory / version
+                subprocess.run(["git", "clone", "--quiet", str(origin), str(clone)], check=True, capture_output=True)
+                assets = clone / "assets"
+                assets.mkdir()
+                (assets / "gondra.rb").write_text(f"version {version}")
+                (assets / "gondra.json").write_text(json.dumps({"version": version}))
+                publish(clone, assets, "v" + version)
+            with ThreadPoolExecutor(max_workers=3) as workers:
+                list(workers.map(push_feed, ["2.1.0", "1.10.0", "2.0.0"]))
+            push_feed("1.9.0")
+            tip = subprocess.check_output(["git", "-C", str(origin), "show", "distribution:bucket/gondra.json"])
+            self.assertEqual(json.loads(tip)["version"], "2.1.0")
 
 
 if __name__ == "__main__":

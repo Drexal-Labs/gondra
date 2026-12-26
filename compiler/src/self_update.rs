@@ -226,6 +226,50 @@ fn confirm(path: &Path, version: &Version) -> Result<()> {
     }
     Ok(())
 }
+// self-replace handles the Windows running-image rename and the Unix atomic swap.
+// Keep an independent recovery copy until the installed bytes and version match.
+fn file_digest(path: &Path) -> Result<String> {
+    let mut digest = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+fn install_candidate(
+    executable: &Path,
+    candidate: &Path,
+    expected: &str,
+    desired: &Version,
+    replace: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let directory = executable.parent().ok_or("missing executable directory")?;
+    let backup = tempfile::Builder::new()
+        .prefix(".gondra-previous-")
+        .suffix(env::consts::EXE_SUFFIX)
+        .tempfile_in(directory)?
+        .into_temp_path();
+    fs::copy(executable, &backup)?;
+    let previous = file_digest(&backup)?;
+    let installed = (|| -> Result<()> {
+        replace(candidate)?;
+        if file_digest(executable)? != expected {
+            return Err("installed release checksum differs from the verified binary".into());
+        }
+        confirm(executable, desired)
+    })();
+    if let Err(cause) = installed {
+        if file_digest(executable).ok().as_ref() != Some(&previous) {
+            if let Err(failed) = backup.persist(executable) {
+                let backup = failed.path.keep()?;
+                return Err(format!(
+                    "update failed ({cause}); restore the previous executable from {}",
+                    backup.display()
+                )
+                .into());
+            }
+        }
+        return Err(format!("update failed; preserved previous executable: {cause}").into());
+    }
+    Ok(())
+}
 pub fn run(version: Option<&str>, channel: &str, check: bool) -> Result<(String, Value)> {
     let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let target = host()?;
@@ -284,8 +328,9 @@ pub fn run(version: Option<&str>, channel: &str, check: bool) -> Result<(String,
         &desired,
         executable.parent().ok_or("missing executable directory")?,
     )?;
-    self_replace::self_replace(&candidate)?;
-    confirm(&executable, &desired)?;
+    install_candidate(&executable, &candidate, &hash, &desired, |path| {
+        self_replace::self_replace(path)
+    })?;
     info["updated"] = json!(true);
     info["installed"] = json!(desired.to_string());
     info["update_available"] = json!(false);
@@ -444,6 +489,24 @@ mod tests {
         assert!(checksum(line.as_bytes(), "gondra-other").is_err());
         assert!(checksum(b"wrong  gondra-bin", "gondra-bin").is_err());
     }
+    #[test]
+    fn failed_platform_swap_restores_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("original");
+        fs::write(&exe, b"known previous executable").unwrap();
+        let result = install_candidate(
+            &exe,
+            &dir.path().join("candidate"),
+            "unused",
+            &Version::parse("1.2.3").unwrap(),
+            |_| {
+                fs::remove_file(&exe)?;
+                Err(std::io::Error::other("simulated interrupted copy"))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"known previous executable");
+    }
     // Called only by the parent test with a private copy of this test executable.
     #[test]
     fn replacement_helper() {
@@ -461,8 +524,14 @@ mod tests {
             directory,
         )
         .unwrap();
-        self_replace::self_replace(&candidate).unwrap();
-        confirm(&exe, &version).unwrap();
+        install_candidate(
+            &exe,
+            &candidate,
+            &env::var("GONDRA_TEST_UPDATE_DIGEST").unwrap(),
+            &version,
+            |path| self_replace::self_replace(path),
+        )
+        .unwrap();
     }
     #[test]
     fn replacement_preserves_previous_executable_on_failure_and_confirms_success() {

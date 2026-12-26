@@ -8,6 +8,8 @@ on:
       - scripts/package_release.py
       - scripts/release_manifests.py
       - scripts/test_release_manifests.py
+      - scripts/cache_private_package.py
+      - scripts/publish_stable_feed.py
       - scripts/install.sh
       - .github/workflows/release.yml
   release:
@@ -119,9 +121,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    concurrency:
-      group: gondra-stable-package-feed
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -135,26 +134,4 @@ jobs:
         working-directory: feed
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
-          if git ls-remote --exit-code --heads origin distribution > /dev/null; then
-            git fetch --depth=1 origin refs/heads/distribution
-            git switch -c distribution FETCH_HEAD
-            if [[ -f bucket/gondra.json ]]; then
-              newer=$(python3 -c 'import json,os; parts=lambda s: tuple(map(int,s.split("."))); print(int(parts(os.environ["RELEASE_TAG"][1:]) >= parts(json.load(open("bucket/gondra.json"))["version"])))')
-              [[ "$newer" == 1 ]] || exit 0
-            fi
-          else
-            status=$?
-            [[ "$status" -eq 2 ]] || exit "$status"
-            git switch --orphan distribution
-          fi
-          mkdir -p Formula bucket
-          cp ../assets/gondra.rb Formula/gondra.rb
-          cp ../assets/gondra.json bucket/gondra.json
-          git add Formula/gondra.rb bucket/gondra.json
-          if ! git diff --staged --quiet; then
-            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Distribute Gondra $RELEASE_TAG"
-            git push origin HEAD:refs/heads/distribution
-          fi
+        run: python3 scripts/publish_stable_feed.py --repo . --assets ../assets --tag "$RELEASE_TAG"
