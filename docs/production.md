@@ -41,17 +41,19 @@ Each release contains a version-pinned `gondra.rb` Homebrew formula and `gondra.
 tap="$(brew --repository)/Library/Taps/drexal-labs/homebrew-gondra"
 mkdir -p "$(dirname "$tap")"
 git clone --single-branch --branch distribution https://github.com/Drexal-Labs/gondra.git "$tap"
-brew install drexal-labs/gondra/gondra
 ```
 
-Update the tap with `git -C "$tap" pull --ff-only` and `brew upgrade drexal-labs/gondra/gondra`. With Scoop, add the same stable branch to the local buckets directory and install by bucket name:
+If Homebrew reports an untrusted tap, run `brew trust --formula drexal-labs/gondra/gondra` once for the formula from this checkout. For a private repository, prime the package cache as described below before installation. Install with `brew install drexal-labs/gondra/gondra`. Update the tap with `git -C "$tap" pull --ff-only`, refresh the private cache if needed, then run `brew upgrade drexal-labs/gondra/gondra`.
+
+With Scoop, add the same stable branch to the local buckets directory:
 
 ```powershell
 $scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { "$HOME\scoop" }
 $bucket = Join-Path $scoopRoot 'buckets\gondra'
 git clone --single-branch --branch distribution https://github.com/Drexal-Labs/gondra.git $bucket
-scoop install gondra/gondra
 ```
+
+For a private repository, prime the Scoop cache before running `scoop install gondra/gondra`.
 
 For a pinned version, the release's `gondra.rb` can be copied into a local Homebrew tap's `Formula` directory. Scoop accepts `scoop install .\gondra.json`. Verify their digests against the signed list. The manifests download archives from GitHub using URLs accessible to the package manager. For private repositories, authenticate the GitHub CLI (`gh auth login` or a scoped `GH_TOKEN`) and clone the tap/bucket using Git's credential helper. Before `brew install` or `scoop install`, run the matching command from a trusted Gondra source checkout:
 
