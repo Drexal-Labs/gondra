@@ -6,12 +6,46 @@ pub(super) fn write(out: &mut String, model: &Model) -> Result<(), String> {
     let cols: Vec<String> = model.fields.iter().map(postgres::column).collect();
     let projection = cols.join(", ");
     let columns = go_string(&projection);
-    let id = model
+    let ids = model.primary_fields();
+    let first = ids
+        .first()
+        .ok_or_else(|| format!("{} has no primary key", model.name))?;
+    let key_type = if ids.len() == 1 {
+        go_type(first)
+    } else {
+        writeln!(out, "type {name}Key struct {{").unwrap();
+        for f in &ids {
+            writeln!(out, "{} {}", exported(&f.name), go_type(f)).unwrap();
+        }
+        out.push_str("}\n");
+        format!("{name}Key")
+    };
+    let primary_orders = ids
+        .iter()
+        .map(|f| format!("{{Column:{}}}", go_string(&postgres::column(f))))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let key_filters = ids
+        .iter()
+        .map(|f| {
+            let value = if ids.len() == 1 {
+                "id".to_owned()
+            } else {
+                format!("id.{}", exported(&f.name))
+            };
+            format!(
+                "{{Column:{},Op:\"=\",Value:{value}}}",
+                go_string(&postgres::column(f))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let touched = model
         .fields
         .iter()
-        .find(|f| f.id)
-        .ok_or_else(|| format!("{} has no primary key", model.name))?;
-    let primary = go_string(&postgres::column(id));
+        .filter(|f| f.updated_at)
+        .map(|f| format!(", {}", go_string(&postgres::column(f))))
+        .collect::<String>();
     writeln!(out, "\ntype {name} struct {{").unwrap();
     for field in &model.fields {
         let opt = if field.nullable { "*" } else { "" };
@@ -56,12 +90,24 @@ func scan{name}(row rt.Scanner, extra ...any) (*{name}, error) {{
         "\nconst {table_name} = {table}\nconst {column_names} = {columns}"
     )
     .unwrap();
+    let col_list = cols
+        .iter()
+        .map(|c| go_string(c))
+        .collect::<Vec<_>>()
+        .join(", ");
     let template = |s: &str| {
         s.replace("«MODEL»", &name)
             .replace("«TABLE»", &table_name)
             .replace("«COLUMNS»", &column_names)
-            .replace("«PRIMARY»", &primary)
-            .replace("«IDTYPE»", &go_type(id))
+            .replace("«COLUMN_LIST»", &col_list)
+            .replace("«PRIMARY_ORDERS»", &primary_orders)
+            .replace("«KEY_FILTERS»", &key_filters)
+            .replace("«TOUCHED»", &touched)
+            .replace(
+                "«HAS_TOUCHED»",
+                if touched.is_empty() { "false" } else { "true" },
+            )
+            .replace("«IDTYPE»", &key_type)
     };
     let fields = cols
         .iter()
@@ -93,6 +139,7 @@ func (b *changes{name}) columns() ([]string, []any) {{
 type {name}Create struct {{
     changes{name}
     executor rt.Executor
+    nested rt.Nested[{name},changes{name}]
     conflict []string
 }}
 
@@ -119,23 +166,41 @@ func (b *{name}Create) statement() (rt.Statement, error) {{"#
         r#"
     columns, args := b.columns()
     if len(b.conflict)>0 {{
-        sql, err := rt.Upsert({table_name}, {column_names}, b.conflict, columns)
+        sql, err := rt.Upsert({table_name}, {column_names}, b.conflict, columns{touched})
         return rt.Statement{{SQL:sql, Args:args}}, err
     }}
     return rt.Statement{{SQL:rt.Insert({table_name}, columns, {column_names}), Args:args}}, nil
 }}
 
 func (b *{name}Create) Save(ctx context.Context) (*{name}, error) {{
-    statement, err := b.statement()
-    if err != nil {{ return nil, err }}
-    return scan{name}(b.executor.QueryRow(ctx, statement.SQL, statement.Args...))
+    return b.saveOn(ctx,b.executor)
+}}
+
+func (b *{name}Create) saveOn(ctx context.Context,executor rt.Executor)(*{name},error) {{
+    return rt.Mutate(ctx,executor,b.changes{name},b.nested,func(tx rt.Executor,values *changes{name})(*{name},error){{
+        copy:=*b
+        copy.changes{name}=*values
+        statement,err:=copy.statement()
+        if err!=nil{{return nil,err}}
+        return scan{name}(tx.QueryRow(ctx,statement.SQL,statement.Args...))
+    }})
 }}
 
 // CreateMany submits the supplied builders in one PostgreSQL batch.
 func (m *{name}Client) CreateMany(ctx context.Context, builders ...*{name}Create) ([]*{name}, error) {{
+    for i,b:=range builders {{ if b==nil{{return nil,fmt.Errorf("nil create builder at index %d",i)}} }}
+    for _,b:=range builders {{
+        if b.nested.Active() {{
+            var result []*{name}
+            err:=rt.WithTx(ctx,m.executor,func(tx rt.Executor)error{{
+                for _,item:=range builders {{row,err:=item.saveOn(ctx,tx);if err!=nil{{return err}};result=append(result,row)}}
+                return nil
+            }})
+            if err!=nil{{return nil,err}};return result,nil
+        }}
+    }}
     statements := make([]rt.Statement,len(builders))
     for i,b := range builders {{
-        if b == nil {{ return nil, fmt.Errorf("nil create builder at index %d", i) }}
         statement, err := b.statement()
         if err != nil {{ return nil, err }}
         statements[i] = statement
@@ -216,13 +281,19 @@ fn write_composite_selectors(
         .filter(|f| f.unique || f.id)
         .map(|f| exported(&f.name))
         .collect::<HashSet<_>>();
-    for index in model.indexes.iter().filter(|x| x.unique) {
+    for index_fields in model
+        .indexes
+        .iter()
+        .filter(|x| x.unique && x.predicate.is_none())
+        .map(|i| &i.fields)
+        .chain((!model.primary_key.is_empty()).then_some(&model.primary_key))
+    {
         let mut params = Vec::new();
         let mut clauses = Vec::new();
         let mut keys = Vec::new();
         let mut setters = Vec::new();
         let mut values = Vec::new();
-        for (i, key) in index.fields.iter().enumerate() {
+        for (i, key) in index_fields.iter().enumerate() {
             let field = model
                 .fields
                 .iter()
@@ -234,14 +305,13 @@ fn write_composite_selectors(
             values.push(format!("value{i}"));
             clauses.push(format!("{} = ${}", postgres::column(field), i + 1));
         }
-        let method = index
-            .fields
+        let method = index_fields
             .iter()
             .map(|f| exported(f))
             .collect::<Vec<_>>()
             .join("And");
         if !methods.insert(method.clone()) {
-            if index.fields.len() == 1 {
+            if index_fields.len() == 1 {
                 continue;
             }
             return Err(format!(
@@ -273,13 +343,30 @@ func (m *{name}Upsert) By{method}({params}) *{name}Create {{
 pub(super) fn operators(f: &Field) -> Vec<(&'static str, &'static str)> {
     let mut ops = vec![("EQ", "="), ("NE", "<>")];
     if !f.list {
-        ops.push(("In", "IN"));
+        ops.extend([("In", "IN"), ("NotIn", "NOT IN")]);
         if !matches!(f.kind.as_str(), "Boolean" | "JSON") {
             ops.extend([("LT", "<"), ("LTE", "<="), ("GT", ">"), ("GTE", ">=")]);
         }
         if f.kind == "String" {
-            ops.extend([("Like", "LIKE"), ("ILike", "ILIKE")]);
+            ops.extend([
+                ("Like", "LIKE"),
+                ("ILike", "ILIKE"),
+                ("Contains", "CONTAINS"),
+                ("StartsWith", "PREFIX"),
+                ("EndsWith", "SUFFIX"),
+                ("Search", "FULLTEXT"),
+            ]);
         }
+    }
+    if f.list {
+        ops.extend([
+            ("Contains", "@>"),
+            ("ContainedBy", "<@"),
+            ("Overlaps", "&&"),
+        ]);
+    }
+    if !f.list && f.kind == "JSON" {
+        ops.extend([("Contains", "@>"), ("HasKey", "?")]);
     }
     ops
 }
@@ -307,12 +394,16 @@ func predicates{name}(filters []{name}Predicate) []rt.Predicate {{
         let column = go_string(&postgres::column(f));
         let ty = go_type(f);
         for (suffix, op) in operators(f) {
-            let arg = if suffix == "In" {
+            let mut prelude = String::new();
+            let arg = if matches!(suffix, "In" | "NotIn") {
+                prelude = format!("if value==nil{{value=[]{ty}{{}}}}\n");
                 format!("...{ty}")
+            } else if suffix == "HasKey" {
+                "string".into()
             } else {
                 ty.clone()
             };
-            writeln!(out,"\nfunc (filters{name}) {field}{suffix}(value {arg}) {name}Predicate {{\nreturn {name}Predicate{{rt.Predicate{{Column:{column}, Op:{}, Value:value}}}}\n}}",go_string(op)).unwrap();
+            writeln!(out,"\nfunc (filters{name}) {field}{suffix}(value {arg}) {name}Predicate {{\n{prelude}return {name}Predicate{{rt.Predicate{{Column:{column}, Op:{}, Value:value}}}}\n}}",go_string(op)).unwrap();
         }
         if f.nullable {
             for (suffix, op) in [("IsNull", "IS NULL"), ("IsNotNull", "IS NOT NULL")] {

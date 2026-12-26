@@ -11,12 +11,14 @@ pub(super) struct Located<T> {
 pub(super) enum Declaration {
     Model(Located<String>, Vec<Member>),
     Enum(Located<String>, Vec<Located<String>>),
+    Generator(Located<String>, Vec<(Located<String>, Located<Value>)>),
     Datasource(Located<String>, Vec<(Located<String>, Located<Value>)>),
 }
 
 pub(super) enum Member {
     Field(AstField),
-    Index(Located<String>, Vec<Located<String>>),
+    Index(Located<String>, Vec<Located<String>>, Option<String>),
+    Map(Located<String>),
 }
 
 pub(super) struct AstField {
@@ -38,5 +40,11 @@ pub(super) enum Value {
     Number(String),
     Name(String),
     Call(String, Option<String>),
-    Named(Vec<(Located<String>, Vec<Located<String>>)>),
+    Named(Option<String>, Vec<(Located<String>, Argument)>),
+}
+
+#[derive(Debug)]
+pub(super) enum Argument {
+    Fields(Vec<Located<String>>),
+    Action(Located<String>),
 }

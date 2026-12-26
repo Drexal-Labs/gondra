@@ -6,11 +6,11 @@ pub fn ident(name: &str) -> String {
 }
 
 pub fn table(model: &Model) -> String {
-    ident(&snake_case(&model.name))
+    ident(&model.db_name())
 }
 
 pub fn column(field: &Field) -> String {
-    ident(&snake_case(&field.name))
+    ident(&field.db_name())
 }
 
 pub fn sql_type(field: &Field) -> Result<String, String> {
@@ -78,13 +78,19 @@ pub fn column_definition(field: &Field) -> Result<String, String> {
 }
 
 pub fn create_table(model: &Model) -> Result<String, String> {
-    let fields = model
+    let mut fields = model
         .fields
         .iter()
         .map(|field| -> Result<String, String> {
             let definition = column_definition(field)?;
             match key_name(model, field) {
-                Some(name) if name.len() == 63 => {
+                Some(name)
+                    if (if field.id {
+                        model.db_name().len() + 5
+                    } else {
+                        model.db_name().len() + field.db_name().len() + 5
+                    }) > 63 =>
+                {
                     let keyword = if field.id { "PRIMARY KEY" } else { "UNIQUE" };
                     let prefix = definition
                         .strip_suffix(keyword)
@@ -95,6 +101,13 @@ pub fn create_table(model: &Model) -> Result<String, String> {
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if !model.primary_key.is_empty() {
+        fields.push(format!(
+            "CONSTRAINT {} PRIMARY KEY ({})",
+            ident(&derived_name(&[model.db_name()], "pkey")),
+            column_list(model, &model.primary_key)
+        ));
+    }
     Ok(format!(
         "CREATE TABLE {} (\n    {}\n);",
         table(model),
@@ -106,43 +119,51 @@ fn string_literal(value: &str) -> String {
     format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
-fn derived_name(parts: &[String], purpose: &str) -> String {
-    let name = format!(
-        "{}_{purpose}",
-        parts
-            .iter()
-            .map(|p| snake_case(p))
-            .collect::<Vec<_>>()
-            .join("_")
-    );
+pub(crate) fn derived_name(parts: &[String], purpose: &str) -> String {
+    let name = format!("{}_{purpose}", parts.join("_"));
     if name.len() <= 63 {
         return name;
     }
     let hash = format!("{:x}", Sha256::digest(name.as_bytes()));
-    format!("{}_{}", &name[..46], &hash[..16])
+    format!("{}_{}", &name[..name.floor_char_boundary(46)], &hash[..16])
 }
 
 pub fn key_name(model: &Model, field: &Field) -> Option<String> {
     if field.id {
-        Some(derived_name(std::slice::from_ref(&model.name), "pkey"))
+        Some(derived_name(&[model.db_name()], "pkey"))
     } else if field.unique {
-        Some(derived_name(
-            &[model.name.clone(), field.name.clone()],
-            "key",
-        ))
+        Some(derived_name(&[model.db_name(), field.db_name()], "key"))
     } else {
         None
     }
 }
 
 pub fn index_name(model: &Model, index: &Index) -> String {
-    let mut parts = vec![model.name.clone()];
-    parts.extend(index.fields.iter().cloned());
+    let mut parts = vec![model.db_name()];
+    parts.extend(index.fields.iter().map(|name| {
+        model
+            .fields
+            .iter()
+            .find(|f| f.name == *name)
+            .expect("validated index")
+            .db_name()
+    }));
+    if let Some(p) = &index.predicate {
+        parts.extend([
+            "where".into(),
+            model
+                .fields
+                .iter()
+                .find(|f| f.name == *p)
+                .expect("validated predicate")
+                .db_name(),
+        ]);
+    }
     derived_name(&parts, if index.unique { "key" } else { "idx" })
 }
 
 pub fn foreign_key_name(model: &Model, relation: &Relation) -> String {
-    derived_name(&[model.name.clone(), relation.name.clone()], "fkey")
+    derived_name(&[model.db_name(), snake_case(&relation.name)], "fkey")
 }
 
 pub fn create_enum(enumeration: &Enum) -> String {
@@ -158,32 +179,63 @@ pub fn create_enum(enumeration: &Enum) -> String {
     )
 }
 
-fn column_list(names: &[String]) -> String {
+fn column_list(model: &Model, names: &[String]) -> String {
     names
         .iter()
-        .map(|s| ident(&snake_case(s)))
+        .map(|s| {
+            column(
+                model
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *s)
+                    .expect("validated column"),
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 pub fn create_index(model: &Model, index: &Index) -> String {
+    let predicate = index
+        .predicate
+        .as_ref()
+        .map(|name| {
+            format!(
+                " WHERE {}",
+                column(
+                    model
+                        .fields
+                        .iter()
+                        .find(|f| f.name == *name)
+                        .expect("validated predicate")
+                )
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "CREATE {}INDEX {} ON {} ({});",
+        "CREATE {}INDEX {} ON {} ({}){predicate};",
         if index.unique { "UNIQUE " } else { "" },
         ident(&index_name(model, index)),
         table(model),
-        column_list(&index.fields)
+        column_list(model, &index.fields)
     )
 }
 
-pub fn add_foreign_key(model: &Model, relation: &Relation) -> String {
+pub fn add_foreign_key(model: &Model, target: &Model, relation: &Relation) -> String {
+    let mut actions = String::new();
+    if let Some(a) = relation.on_delete {
+        actions.push_str(&format!(" ON DELETE {}", a.sql()));
+    }
+    if let Some(a) = relation.on_update {
+        actions.push_str(&format!(" ON UPDATE {}", a.sql()));
+    }
     format!(
-        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({});",
+        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){actions};",
         table(model),
         ident(&foreign_key_name(model, relation)),
-        column_list(&relation.fields),
-        ident(&snake_case(&relation.target)),
-        column_list(&relation.references)
+        column_list(model, &relation.fields),
+        table(target),
+        column_list(target, &relation.references)
     )
 }
 
@@ -199,8 +251,27 @@ pub fn ddl(schema: &Schema) -> Result<String, String> {
     }
     // Defer foreign keys until every referenced table and unique index exists, including cycles.
     for model in &schema.models {
-        for relation in model.relations.iter().filter(|r| !r.list) {
-            statements.push(add_foreign_key(model, relation));
+        for relation in &model.relations {
+            let target = schema
+                .models
+                .iter()
+                .find(|m| m.name == relation.target)
+                .expect("validated relation");
+            if !relation.fields.is_empty() {
+                statements.push(add_foreign_key(model, target, relation));
+            }
+            if let Some(j) = &relation.join {
+                if j.local_column == "a" {
+                    let a = model.primary_fields()[0];
+                    let b = target.primary_fields()[0];
+                    statements.push(format!("CREATE TABLE {} (\n    a {} NOT NULL REFERENCES {} ({}) ON DELETE CASCADE,\n    b {} NOT NULL REFERENCES {} ({}) ON DELETE CASCADE,\n    PRIMARY KEY (a, b)\n);",ident(&j.table),sql_type(a)?,table(model),column(a),sql_type(b)?,table(target),column(b)));
+                    statements.push(format!(
+                        "CREATE INDEX {} ON {} (b, a);",
+                        ident(&derived_name(std::slice::from_ref(&j.table), "reverse_idx")),
+                        ident(&j.table)
+                    ));
+                }
+            }
         }
     }
     Ok(format!(

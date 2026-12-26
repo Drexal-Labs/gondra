@@ -59,7 +59,7 @@ for _, user := range users {
 }
 ```
 
-`FindUnique` exposes methods for primary keys, unique fields, and composite unique indexes. `Query().Where(...)` and `FindMany(...)` build the same query. Filters combine with AND, `Count(ctx)` counts all matches before pagination, and `First(ctx)` returns `runtime.ErrNotFound` when no rows match. Without explicit ordering, queries order by primary key. Query and mutation builders are mutable and belong to a single operation.
+`FindUnique` exposes methods for primary keys, unique fields, and composite unique indexes. `Query().Where(...)` and `FindMany(...)` build the same query. Separate filter arguments combine with AND, `Count(ctx)` counts all matches before pagination, and `First(ctx)` returns `runtime.ErrNotFound` when no rows match. Ordinary queries default to primary-key ordering. For a distinct projection, pass an explicit order on a selected field when the order matters. Query and mutation builders are mutable and belong to a single operation.
 
 `LoadPosts` populates the supplied users' posts. `client.Post.LoadAuthor(ctx, posts...)` loads the opposite direction. Each loader joins all supplied parents' keys in one query, splitting large batches at PostgreSQL's bind-parameter limit. A loaded list with no related rows is empty.
 
@@ -76,3 +76,63 @@ for _, user := range users {
 | Enum | Named string type and constants |
 | Scalar or enum array | Slice of the element type |
 | Nullable field | Pointer to the underlying type |
+
+## Boolean filters, projections, and aggregates
+
+`UserWhere.And`, `Or`, and `Not` combine typed predicates. String fields expose `Contains`, `StartsWith`, and `EndsWith`. These helpers match their arguments literally, including percent signs and underscores. `Like` and `ILike` accept PostgreSQL patterns. `In` and `NotIn` take variadic scalar values. Array fields expose `Contains`, `ContainedBy`, and `Overlaps`. JSONB fields support `Contains` and `HasKey`. A string field's `Search` method uses PostgreSQL's simple text-search dictionary and a parameterized plain-text query.
+
+```go
+query := client.User.Query().
+    Where(db.UserWhere.Or(
+        db.UserWhere.EmailEndsWith("@example.com"),
+        db.UserWhere.HasPosts(db.PostWhere.TitleSearch("postgres")),
+    )).
+    Select(db.UserFields.Email).
+    OrderBy(db.UserBy.EmailAsc()).
+    Limit(20)
+rows, total, err := query.AllWithTotal(ctx)
+```
+
+`Select` fetches the requested columns into the corresponding model fields. Other fields retain their Go zero values. `Distinct` deduplicates selected rows before pagination. `AllWithTotal` uses a common table expression and a window function to return a page and its total count from one PostgreSQL snapshot. It returns the count even for an empty page. Use full model rows with eager relationship loading.
+
+`query.SQL()` returns the SQL and bound values separately. `query.Exists(ctx)` checks whether any record matches. `query.Aggregate()` exposes field-specific minimum and maximum methods on supported orderable fields and sum and average methods on numeric fields. Numeric aggregates preserve PostgreSQL numeric precision. A nil aggregate value means no non-null input values matched. The aggregate operates on rows matching the filters before pagination. `query.Count(ctx)` also honors `Distinct`.
+
+Numeric update builders support atomic operations such as `IncrementPoints(1)` and `DecrementPoints(2)`. PostgreSQL applies the arithmetic in the UPDATE statement. A SQL NULL continues to follow SQL arithmetic rules. An `@updatedAt` field takes a database timestamp when the generated client creates or updates a record, unless the caller sets the timestamp explicitly. When a model declares `@@id([team, slug])`, its generated key struct supplies both fields to `Update` and `Delete`. `FindUnique().ByTeamAndSlug` and `Upsert().ByTeamAndSlug` also accept them directly.
+
+## Nested writes and eager loading
+
+In the vision example, a user has several posts and one optional profile. Pass a child create builder to write that record in the same transaction as its parent. The generator supplies the foreign key.
+
+```go
+person, err := client.User.Create().
+    SetEmail("ada@example.com").
+    CreatePosts(client.Post.Create().SetTitle("Getting started")).
+    CreateProfile(client.Profile.Create().SetBio("Go developer")).
+    Save(ctx)
+if err != nil {
+    return err
+}
+_, err = client.User.Update(person.ID).
+    UpdatePosts(func(update *db.PostUpdateMany) { update.SetPublished(true) }).
+    Save(ctx)
+```
+
+`DeletePosts(filters...)` on a user update deletes the matching related posts. A failure in any nested write rolls back the parent and its nested writes. PostgreSQL foreign keys apply throughout. A required owning reference must continue to point to an existing record.
+
+Read related data with `WithPosts()` or `WithProfile()` on a query. Each include runs a batched query for the returned parents. Explicit `LoadPosts` and `LoadProfile` calls can populate existing models later. Related records can also be tested with `UserWhere.HasPosts(...)` and `UserWhere.HasProfile(...)`. For implicit many-to-many relations the generated model client exposes `Link<Relation>` and `Unlink<Relation>` methods taking a parent record followed by target records. The same eager loaders and relation predicates work in either direction.
+
+## Raw PostgreSQL
+
+`client.Raw(sql, args...)` executes parameterized SQL on the current pool or transaction. Use `Scan` for one row, `Exec` for commands, or `Rows` for streaming. A caller receiving `Rows` closes the result set and checks its final error. `runtime.Collect` accepts pgx row mappers for typed multi-row results.
+
+```go
+type RankedEmail struct {
+    Email    string
+    Position int64
+}
+query := client.Raw(`
+    WITH authors AS (SELECT email FROM "user" WHERE email LIKE $1)
+    SELECT email, row_number() OVER (ORDER BY email) AS position
+    FROM authors ORDER BY position`, "%@example.com")
+ranked, err := runtime.Collect(ctx, query, pgx.RowToStructByName[RankedEmail])
+```

@@ -1,6 +1,9 @@
 //! Schema syntax, validation and the deterministic IR consumed by both generators.
 mod ast;
+mod cycles;
+mod redact;
 mod relations;
+pub use redact::redact_credentials;
 mod syntax;
 
 use std::{
@@ -16,6 +19,8 @@ use ast::{AstField, Declaration, Located, Member, Value};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Schema {
     pub datasource_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator_output: Option<String>,
     pub models: Vec<Model>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enums: Vec<Enum>,
@@ -23,6 +28,10 @@ pub struct Schema {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Model {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_key: Vec<String>,
     pub name: String,
     pub fields: Vec<Field>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -33,6 +42,10 @@ pub struct Model {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Field {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub updated_at: bool,
     pub name: String,
     pub kind: String,
     pub nullable: bool,
@@ -51,18 +64,91 @@ pub struct Enum {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Index {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
     pub fields: Vec<String>,
     pub unique: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Relation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update: Option<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<Join>,
     pub name: String,
     pub target: String,
     pub fields: Vec<String>,
     pub references: Vec<String>,
     pub list: bool,
     pub nullable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Action {
+    Cascade,
+    Restrict,
+    SetNull,
+    SetDefault,
+    NoAction,
+}
+impl Action {
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::Cascade => "CASCADE",
+            Self::Restrict => "RESTRICT",
+            Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
+            Self::NoAction => "NO ACTION",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Join {
+    pub table: String,
+    pub local_column: String,
+    pub target_column: String,
+}
+
+impl Model {
+    pub fn db_name(&self) -> String {
+        self.mapped
+            .clone()
+            .unwrap_or_else(|| snake_case(&self.name))
+    }
+    pub fn primary_fields(&self) -> Vec<&Field> {
+        if self.primary_key.is_empty() {
+            self.fields.iter().filter(|f| f.id).collect()
+        } else {
+            self.primary_key
+                .iter()
+                .filter_map(|name| self.fields.iter().find(|f| f.name == *name))
+                .collect()
+        }
+    }
+}
+impl Field {
+    pub fn db_name(&self) -> String {
+        self.mapped
+            .clone()
+            .unwrap_or_else(|| snake_case(&self.name))
+    }
+}
+
+fn mapped_name(source: &str, loc: Located<String>) -> Result<String, String> {
+    if loc.value.is_empty() || loc.value.len() > 63 || loc.value.contains('\0') {
+        return Err(diagnostic(
+            source,
+            loc.span,
+            "database identifiers must be 1–63 UTF-8 bytes without NUL",
+        ));
+    }
+    Ok(loc.value)
 }
 
 pub fn is_scalar(kind: &str) -> bool {
@@ -109,10 +195,11 @@ fn diagnostic(source: &str, span: Range<usize>, message: &str) -> String {
         .with_message(message)
         .with_label(Label::new(("schema", span)).with_message(message))
         .finish();
+    let masked = redact::diagnostic_source(source);
     report
-        .write(("schema", Source::from(source)), &mut rendered)
+        .write(("schema", Source::from(masked.as_str())), &mut rendered)
         .expect("writing to memory");
-    String::from_utf8(rendered).expect("Ariadne emits UTF-8")
+    redact_credentials(&String::from_utf8(rendered).expect("Ariadne emits UTF-8"))
 }
 
 fn canonical_default(kind: &str, value: &Value, enums: &[Enum]) -> Option<String> {
@@ -187,17 +274,9 @@ fn validate_field(source: &str, ast: AstField, enums: &[Enum]) -> Result<Field, 
             &format!("unknown field type `{}`", ast.kind.value),
         ));
     }
-    if matches!(
-        snake_case(&ast.name.value).as_str(),
-        "ctid" | "tableoid" | "xmin" | "xmax" | "cmin" | "cmax"
-    ) {
-        return Err(diagnostic(
-            source,
-            ast.name.span,
-            "field conflicts with a PostgreSQL system column",
-        ));
-    }
     let mut field = Field {
+        mapped: None,
+        updated_at: false,
         name: ast.name.value,
         kind: ast.kind.value,
         nullable: ast.nullable,
@@ -217,6 +296,23 @@ fn validate_field(source: &str, ast: AstField, enums: &[Enum]) -> Result<Field, 
             ));
         }
         match (name, attr.argument) {
+            (
+                "map",
+                Some(Located {
+                    value: Value::String(value),
+                    span,
+                }),
+            ) => field.mapped = Some(mapped_name(source, Located { value, span })?),
+            ("updatedAt", None) if field.kind == "DateTime" && !field.list && !field.nullable => {
+                field.updated_at = true
+            }
+            ("updatedAt", _) => {
+                return Err(diagnostic(
+                    source,
+                    attr.name.span,
+                    "@updatedAt requires a required DateTime field",
+                ))
+            }
             ("id", None) if field.nullable || field.list => {
                 return Err(diagnostic(
                     source,
@@ -266,6 +362,26 @@ fn validate_field(source: &str, ast: AstField, enums: &[Enum]) -> Result<Field, 
                 ))
             }
         }
+    }
+    if field.updated_at {
+        if field.default.as_deref().is_some_and(|v| v != "now()") {
+            return Err(diagnostic(
+                source,
+                ast.name.span,
+                "@updatedAt requires a now() default",
+            ));
+        }
+        field.default = Some("now()".into());
+    }
+    if matches!(
+        field.db_name().as_str(),
+        "ctid" | "tableoid" | "xmin" | "xmax" | "cmin" | "cmax"
+    ) {
+        return Err(diagnostic(
+            source,
+            ast.name.span,
+            "field conflicts with a PostgreSQL system column",
+        ));
     }
     Ok(field)
 }
@@ -333,12 +449,51 @@ pub fn parse(source: &str) -> Result<Schema, String> {
     let declarations = syntax::parse(source)?;
     let mut environment = None;
     let mut names = HashSet::new();
+    let mut generator = None;
     let mut model_names = HashSet::new();
     let mut enums = Vec::new();
     let mut definitions = Vec::new();
     let mut locations = HashMap::new();
     for declaration in declarations {
         match declaration {
+            Declaration::Generator(name, settings) => {
+                if generator.is_some() {
+                    return Err(diagnostic(
+                        source,
+                        name.span,
+                        "only one generator is allowed",
+                    ));
+                }
+                let mut provider = false;
+                let mut output = None;
+                for (key, val) in settings {
+                    match (key.value.as_str(), val.value) {
+                        ("provider", Value::String(v)) if v == "gondra-client" && !provider => {
+                            provider = true
+                        }
+                        ("output", Value::String(v))
+                            if output.is_none() && !v.is_empty() && !v.contains('\0') =>
+                        {
+                            output = Some(v)
+                        }
+                        _ => {
+                            return Err(diagnostic(
+                                source,
+                                key.span,
+                                "invalid or duplicated generator setting",
+                            ))
+                        }
+                    }
+                }
+                if !provider {
+                    return Err(diagnostic(
+                        source,
+                        name.span,
+                        "generator requires provider = \"gondra-client\"",
+                    ));
+                }
+                generator = Some(output);
+            }
             Declaration::Datasource(name, settings) => {
                 if environment.is_some() {
                     return Err(diagnostic(
@@ -378,6 +533,8 @@ pub fn parse(source: &str) -> Result<Schema, String> {
     for (name, members) in definitions {
         let mut model = Model {
             name: name.value,
+            mapped: None,
+            primary_key: Vec::new(),
             fields: Vec::new(),
             indexes: Vec::new(),
             relations: Vec::new(),
@@ -398,7 +555,25 @@ pub fn parse(source: &str) -> Result<Schema, String> {
                         model.fields.push(validate_field(source, field, &enums)?);
                     }
                 }
-                Member::Index(kind, fields) => {
+                Member::Map(loc) => {
+                    if model.mapped.is_some() {
+                        return Err(diagnostic(source, loc.span, "duplicate @@map"));
+                    }
+                    model.mapped = Some(mapped_name(source, loc)?);
+                }
+                Member::Index(kind, fields, predicate) => {
+                    if kind.value == "id" {
+                        if !model.primary_key.is_empty() || predicate.is_some() || fields.len() < 2
+                        {
+                            return Err(diagnostic(
+                                source,
+                                kind.span,
+                                "@@id requires at least two columns, once per model",
+                            ));
+                        }
+                        model.primary_key = fields.into_iter().map(|f| f.value).collect();
+                        continue;
+                    }
                     let unique = match kind.value.as_str() {
                         "index" => false,
                         "unique" => true,
@@ -411,13 +586,39 @@ pub fn parse(source: &str) -> Result<Schema, String> {
                         }
                     };
                     model.indexes.push(Index {
+                        predicate,
                         fields: fields.into_iter().map(|f| f.value).collect(),
                         unique,
                     });
                 }
             }
         }
-        if model.fields.iter().filter(|field| field.id).count() != 1 {
+        let mut physical = HashSet::new();
+        for f in &model.fields {
+            if !physical.insert(f.db_name()) {
+                return Err(diagnostic(
+                    source,
+                    name.span,
+                    "duplicate mapped database column",
+                ));
+            }
+        }
+        if !model.primary_key.is_empty()
+            && (model.primary_fields().len() != model.primary_key.len()
+                || model.primary_key.iter().collect::<HashSet<_>>().len()
+                    != model.primary_key.len()
+                || model.primary_fields().iter().any(|f| f.nullable || f.list))
+        {
+            return Err(diagnostic(
+                source,
+                name.span,
+                "composite primary key requires distinct required scalar fields",
+            ));
+        }
+        if model.fields.iter().filter(|field| field.id).count()
+            + usize::from(!model.primary_key.is_empty())
+            != 1
+        {
             return Err(diagnostic(
                 source,
                 name.span,
@@ -433,11 +634,13 @@ pub fn parse(source: &str) -> Result<Schema, String> {
             "schema requires at least one model",
         ));
     }
-    let schema = Schema {
+    let mut schema = Schema {
+        generator_output: generator.flatten(),
         datasource_env: environment.unwrap_or_else(|| "DATABASE_URL".to_owned()),
         models,
         enums,
     };
+    relations::resolve_joins(source, &mut schema, &locations)?;
     relations::validate(source, &schema, &locations)?;
     Ok(schema)
 }

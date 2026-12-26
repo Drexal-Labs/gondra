@@ -1,0 +1,18 @@
+[paths]
+schema = "schema.gondra"
+client = "db"
+migrations = "migrations"
+
+[database]
+url = "${DATABASE_URL}"
+
+[seed]
+package = "./seed"
+
+[logging]
+queries = false
+slow_query_ms = 250
+
+[pool]
+max_conns = 8
+min_conns = 0

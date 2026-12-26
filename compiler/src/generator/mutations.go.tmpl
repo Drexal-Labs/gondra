@@ -1,5 +1,6 @@
 
 type «MODEL»Update struct {
+    nested rt.Nested[«MODEL»,changes«MODEL»]
     changes«MODEL»
     executor rt.Executor
     filters []rt.Predicate
@@ -12,7 +13,7 @@ type «MODEL»UpdateMany struct {
 }
 
 func (m *«MODEL»Client) Update(id «IDTYPE») *«MODEL»Update {
-    return &«MODEL»Update{executor:m.executor, filters:[]rt.Predicate{{Column:«PRIMARY», Op:"=", Value:id}}}
+    return &«MODEL»Update{executor:m.executor, filters:[]rt.Predicate{«KEY_FILTERS»}}
 }
 
 func (m *«MODEL»Client) UpdateMany(filters ...«MODEL»Predicate) *«MODEL»UpdateMany {
@@ -20,22 +21,28 @@ func (m *«MODEL»Client) UpdateMany(filters ...«MODEL»Predicate) *«MODEL»Up
 }
 
 func (b *«MODEL»Update) Save(ctx context.Context) (*«MODEL», error) {
-    columns, values := b.columns()
-    sql, args, err := rt.Update(«TABLE», «COLUMNS», columns, values, b.filters)
-    if err != nil { return nil, err }
-    return scan«MODEL»(b.executor.QueryRow(ctx, sql, args...))
+    return rt.Mutate(ctx,b.executor,b.changes«MODEL»,b.nested,func(tx rt.Executor,changes *changes«MODEL»)(*«MODEL»,error){
+        columns, values := changes.columns()
+        if len(columns)==0 && b.nested.Active() && !«HAS_TOUCHED» {
+            sql,args,err:=rt.Select(«TABLE»,«COLUMNS»,rt.Query{Predicates:b.filters})
+            if err!=nil {return nil,err}
+            return scan«MODEL»(tx.QueryRow(ctx,sql+" FOR UPDATE",args...))
+        }
+        sql,args,err:=rt.Update(«TABLE»,«COLUMNS»,columns,values,b.filters«TOUCHED»)
+        if err!=nil{return nil,err};return scan«MODEL»(tx.QueryRow(ctx,sql,args...))
+    })
 }
 
 func (b *«MODEL»UpdateMany) Save(ctx context.Context) (int64, error) {
     columns, values := b.columns()
-    sql, args, err := rt.Update(«TABLE», "", columns, values, b.filters)
+    sql, args, err := rt.Update(«TABLE», "", columns, values, b.filters«TOUCHED»)
     if err != nil { return 0, err }
     tag, err := b.executor.Exec(ctx, sql, args...)
     return tag.RowsAffected(), rt.Translate(err)
 }
 
 func (m *«MODEL»Client) Delete(ctx context.Context, id «IDTYPE») (*«MODEL», error) {
-    sql, args, err := rt.Delete(«TABLE», «COLUMNS», []rt.Predicate{{Column:«PRIMARY», Op:"=", Value:id}})
+    sql, args, err := rt.Delete(«TABLE», «COLUMNS», []rt.Predicate{«KEY_FILTERS»})
     if err != nil { return nil, err }
     return scan«MODEL»(m.executor.QueryRow(ctx, sql, args...))
 }

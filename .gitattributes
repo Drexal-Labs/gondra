@@ -1,0 +1,5 @@
+# Signatures, package digests and migration checksums cover the exact file bytes.
+compiler/src/plugins/bundled/** -text
+compiler/tests/update-fixtures/cosign-v3-blob.* -text
+**/migrations/**/migration.sql -text
+**/migrations/**/schema.json -text

@@ -43,6 +43,22 @@ pub fn set_namespace(tx: &mut Transaction, schema: &str) -> Result<()> {
     Ok(())
 }
 
+// pg_get_indexdef quotes an index or table name that contains spaces. Look for
+// the access method outside quoted identifiers, including doubled SQL quotes.
+fn index_definition(definition: &str) -> Option<&str> {
+    let mut quoted = false;
+    for (offset, ch) in definition.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted {
+            if let Some(tail) = definition[offset..].strip_prefix(" USING ") {
+                return Some(tail);
+            }
+        }
+    }
+    None
+}
+
 pub fn read(tx: &mut Transaction) -> Result<Catalog> {
     let mut catalog = Catalog::default();
     for row in tx.query(
@@ -95,7 +111,7 @@ pub fn read(tx: &mut Transaction) -> Result<Catalog> {
         AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid=i.oid AND c.conrelid=t.oid AND c.contype IN ('u','p','x'))",
         &[&HISTORY])? {
         let def: String = row.get(3);
-        let (_, tail) = def.split_once(" USING ").ok_or("unsupported PostgreSQL index definition")?;
+        let tail = index_definition(&def).ok_or("unsupported PostgreSQL index definition")?;
         let table: String = row.get(0);
         if let Some(t) = catalog.tables.get_mut(&table) {
             t.indexes.insert(row.get(1), Index {unique:row.get(2),definition:tail.into()});

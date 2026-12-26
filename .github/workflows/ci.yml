@@ -17,7 +17,8 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo run --locked -- generate --schema examples/basic/schema.gondra
       - run: cargo run --locked -- generate --schema examples/blog/schema.gondra
-      - run: git diff --exit-code -- examples/basic/db examples/blog/db
+      - run: cargo run --locked -- generate --schema examples/vision/schema.gondra
+      - run: git diff --exit-code -- examples/basic/db examples/blog/db examples/vision/db
       - run: go test -race ./...
       - run: go test ./benchmarks -run '^$' -bench . -benchtime=1x
       - run: go test -run '^$' -bench . -benchtime=1x

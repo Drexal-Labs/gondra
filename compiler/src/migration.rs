@@ -104,11 +104,15 @@ fn write_migration(
     Ok(path)
 }
 
-pub fn connection(env: &str) -> Result<Client> {
+pub fn connect_unlocked(env: &str) -> Result<Client> {
     let dsn =
         std::env::var(env).map_err(|_| format!("set {env} to a PostgreSQL connection URL"))?;
     let tls = MakeTlsConnector::new(native_tls::TlsConnector::new()?);
-    let mut client = Client::connect(&dsn, tls)?;
+    Ok(Client::connect(&dsn, tls)?)
+}
+
+pub fn connection(env: &str) -> Result<Client> {
+    let mut client = connect_unlocked(env)?;
     // One session owns the lock across all migration transactions. PostgreSQL
     // releases it on disconnect, including when the CLI is interrupted.
     client.query_one("SELECT pg_advisory_lock(hashtextextended(current_database() || '/' || current_schema(), 741934))", &[])?;
@@ -143,7 +147,7 @@ fn history(tx: &mut Transaction) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-fn verify(tx: &mut Transaction, files: &[Migration]) -> Result<usize> {
+fn verified_prefix(tx: &mut Transaction, files: &[Migration]) -> Result<usize> {
     let applied = history(tx)?;
     for (index, (name, checksum)) in applied.iter().enumerate() {
         let file = files
@@ -153,21 +157,28 @@ fn verify(tx: &mut Transaction, files: &[Migration]) -> Result<usize> {
             return Err(format!("migration history mismatch at {name}").into());
         }
     }
+    Ok(applied.len())
+}
+
+fn verify(tx: &mut Transaction, files: &[Migration]) -> Result<usize> {
+    let applied = verified_prefix(tx, files)?;
     let empty = Catalog::default();
     let expected = applied
-        .len()
         .checked_sub(1)
         .map(|last| &files[last].target)
         .unwrap_or(&empty);
     if &catalog::read(tx)? != expected {
         return Err("schema drift: PostgreSQL differs from the recorded migration history (use db pull or migrate diff to inspect)".into());
     }
-    Ok(applied.len())
+    Ok(applied)
 }
 
+fn ensure_history(tx: &mut Transaction) -> Result<()> {
+    tx.batch_execute("CREATE TABLE IF NOT EXISTS _gondra_migrations (name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())")?;
+    Ok(())
+}
 fn apply(tx: &mut Transaction, file: &Migration) -> Result<()> {
-    tx.batch_execute("CREATE TABLE IF NOT EXISTS _gondra_migrations (
-        name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())")?;
+    ensure_history(tx)?;
     tx.batch_execute(&file.sql)
         .map_err(|e| format!("applying {}: {}", file.name, db_error(&e)))?;
     if catalog::read(tx)? != file.target {
@@ -208,10 +219,83 @@ pub enum Operation<'a> {
     Dev { name: &'a str, allow: bool },
     Deploy { allow: bool },
     Status,
+    History,
+    Resolve { name: &'a str, applied: bool },
+    Rollback { name: &'a str, allow: bool },
     Diff,
     Reset,
     Push { allow: bool, preview: bool },
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DiffSource {
+    Database,
+    Schema,
+    History,
+}
+
+pub fn diff(schema: &Schema, dir: &Path, from: DiffSource, to: DiffSource) -> Result<String> {
+    if from == to {
+        return Err("diff requires two different sources".into());
+    }
+    let mut client = connection(&schema.datasource_env)?;
+    let mut tx = begin(&mut client)?;
+    let mut read = |source| -> Result<Catalog> {
+        match source {
+            DiffSource::Database => catalog::read(&mut tx),
+            DiffSource::Schema => catalog::desired(&mut tx, &ddl(schema)?),
+            DiffSource::History => Ok(migrations(dir)?.pop().map(|f| f.target).unwrap_or_default()),
+        }
+    };
+    let changes = plan::diff(&read(from)?, &read(to)?)?;
+    Ok(if changes.is_empty() {
+        "Schema is up to date.".into()
+    } else {
+        changes.sql()
+    })
+}
+
+fn resolve(tx: &mut Transaction, files: &[Migration], name: &str, applied: bool) -> Result<String> {
+    let count = verified_prefix(tx, files)?;
+    let index = if applied {
+        count
+    } else {
+        count
+            .checked_sub(1)
+            .ok_or("there is no applied migration to mark rolled back")?
+    };
+    let file=files.get(index).filter(|f|f.name==name).ok_or("resolve must name the next pending migration (--applied) or the latest applied migration (--rolled-back)")?;
+    let empty = Catalog::default();
+    let expected = if applied {
+        &file.target
+    } else {
+        index
+            .checked_sub(1)
+            .map(|i| &files[i].target)
+            .unwrap_or(&empty)
+    };
+    if catalog::read(tx)? != *expected {
+        return Err(
+            "resolve refused: live catalog does not match the requested migration boundary".into(),
+        );
+    }
+    if applied {
+        ensure_history(tx)?;
+        tx.execute(
+            "INSERT INTO _gondra_migrations(name,checksum) VALUES ($1,$2)",
+            &[&name, &file.checksum],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM _gondra_migrations WHERE name=$1 AND checksum=$2",
+            &[&name, &file.checksum],
+        )?;
+    }
+    Ok(format!(
+        "Marked {name} {}",
+        if applied { "applied" } else { "rolled back" }
+    ))
+}
+
 pub fn run(schema: &Schema, dir: &Path, op: Operation<'_>) -> Result<String> {
     let _file_lock = if matches!(op, Operation::Dev { .. }) {
         fs::create_dir_all(dir)?;
@@ -254,8 +338,69 @@ pub fn run(schema: &Schema, dir: &Path, op: Operation<'_>) -> Result<String> {
         }
         _ => (),
     }
+    if matches!(op, Operation::History) {
+        if history(&mut tx)?.is_empty() {
+            return Ok("No applied migrations.".into());
+        }
+        let entries=tx.query("SELECT name,checksum,to_char(applied_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') FROM _gondra_migrations ORDER BY name",&[])?;
+        return Ok(entries
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {} UTC {}",
+                    r.get::<_, String>(0),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(1)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
     let mut files = migrations(dir)?;
+    if let Operation::Resolve { name, applied } = op {
+        let message = resolve(&mut tx, &files, name, applied)?;
+        tx.commit()?;
+        return Ok(message);
+    }
     let applied = verify(&mut tx, &files)?;
+    if let Operation::Rollback { name, allow } = op {
+        let last = applied
+            .checked_sub(1)
+            .ok_or("there is no applied migration to roll back")?;
+        let file = &files[last];
+        if file.name != name {
+            return Err(format!(
+                "rollback must name the latest applied migration ({})",
+                file.name
+            )
+            .into());
+        }
+        let empty = Catalog::default();
+        let previous = last
+            .checked_sub(1)
+            .map(|i| &files[i].target)
+            .unwrap_or(&empty);
+        let forward = plan::diff(previous, &file.target)?;
+        if forward.sql() != file.sql || !forward.destructive.is_empty() {
+            return Err("automatic rollback requires a generated forward migration that did not remove data or convert column types; restore manually, then use migrate resolve".into());
+        }
+        let inverse = plan::diff(&file.target, previous)?;
+        inverse.require_consent(allow)?;
+        tx.batch_execute(&inverse.sql())?;
+        if catalog::read(&mut tx)? != *previous {
+            return Err(
+                "rollback did not reproduce the preceding catalog; changes rolled back".into(),
+            );
+        }
+        tx.execute(
+            "DELETE FROM _gondra_migrations WHERE name=$1 AND checksum=$2",
+            &[&name, &file.checksum],
+        )?;
+        tx.commit()?;
+        return Ok(format!(
+            "Rolled back {name}; the forward migration is pending"
+        ));
+    }
     if matches!(op, Operation::Reset) {
         let current = catalog::read(&mut tx)?;
         tx.batch_execute(&plan::diff(&current, &Catalog::default())?.sql())?;

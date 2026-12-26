@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gondra Studio</title>
+    <link rel="stylesheet" href="/studio.css" />
+    <script defer src="/studio.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="mark" aria-hidden="true"></span>Gondra <span>Studio</span>
+      </div>
+      <nav aria-label="Workspace">
+        <button data-screen="records" aria-current="page">Database</button
+        ><button data-screen="diagram">Schema map</button
+        ><button data-screen="migrations">Migrations</button
+        ><button data-screen="activity">Activity</button>
+      </nav>
+      <span id="mode">Connecting…</span>
+    </header>
+    <div class="workspace">
+      <aside>
+        <div class="dbidentity">
+          <span class="dbsign" aria-hidden="true">▤</span>
+          <div>
+            <strong id="database">PostgreSQL</strong
+            ><small id="namespace"></small>
+          </div>
+        </div>
+        <label for="tablesearch">Tables</label
+        ><input id="tablesearch" type="search" placeholder="Find a table" />
+        <div id="tables" aria-label="Tables"></div>
+      </aside>
+      <main>
+        <div class="heading">
+          <div>
+            <div id="path"></div>
+            <h1 id="title">Database</h1>
+          </div>
+          <button id="refresh">Refresh</button>
+        </div>
+        <div id="error" role="alert" hidden></div>
+        <nav id="tabs" aria-label="Table views">
+          <button data-view="records" aria-current="page">Records</button
+          ><button data-view="schema">Schema</button
+          ><button data-view="relations">Relationships</button>
+        </nav>
+        <div id="tools">
+          <label for="search" class="sr">Search records</label
+          ><input
+            type="search"
+            id="search"
+            placeholder="Search records"
+          /><label for="filter" class="sr">Filter column</label
+          ><select id="filter">
+            <option value="">Filter by field</option></select
+          ><input
+            id="filtervalue"
+            aria-label="Exact field value"
+            placeholder="Exact value"
+            hidden
+          /><label id="nullfilterwrap" hidden
+            ><input id="nullfilter" type="checkbox" /> NULL</label
+          >
+        </div>
+        <div id="content" aria-live="polite"></div>
+        <div id="pages" hidden>
+          <span id="range"></span>
+          <div>
+            <button id="prev">Previous</button><button id="next">Next</button>
+          </div>
+        </div>
+      </main>
+    </div>
+    <dialog id="editor">
+      <form method="dialog">
+        <header>
+          <h2 id="editTitle">Record</h2>
+          <button aria-label="Close record" value="close">×</button>
+        </header>
+      </form>
+      <div id="fields"></div>
+      <div id="mutationError" role="alert" hidden></div>
+      <div id="actions">
+        <button id="delete" class="danger">Delete record</button
+        ><button id="save" class="primary">Save changes</button>
+      </div>
+      <div id="confirmbox" hidden>
+        <label for="confirm"></label
+        ><input id="confirm" autocomplete="off" /><button
+          id="confirmdelete"
+          class="danger"
+        >
+          Confirm delete
+        </button>
+      </div>
+    </dialog>
+  </body>
+</html>

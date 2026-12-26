@@ -13,3 +13,27 @@ model Entry {
  ownerEmail String
  owner Account @relation(fields:[tenant,ownerEmail],references:[tenant,email])
 }
+model Metric {
+    team Int @map("team id")
+    slug String
+    total Int @default(0)
+    tags String[]
+    data JSON
+    @@id([team, slug])
+    @@map("Team Metrics")
+}
+model Writer {
+    id String @id
+    circles Circle[]
+}
+model Circle {
+    id String @id
+    description String?
+    writers Writer[]
+}
+
+model Remark {
+    id Int @id
+    editorId String?
+    editor Writer? @relation(fields:[editorId],references:[id])
+}

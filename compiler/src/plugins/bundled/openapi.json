@@ -1,0 +1,11 @@
+{
+  "name": "@gondra/generator-openapi",
+  "version": "1.0.0",
+  "metadata": {
+    "kind": "openapi-components",
+    "gondra": ">=0.2.0, <1.0.0",
+    "dependencies": {}
+  },
+  "title": "Gondra schema",
+  "descriptions": {}
+}

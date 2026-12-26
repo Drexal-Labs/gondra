@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 
 	rt "github.com/Drexal-Labs/gondra/runtime"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -21,27 +20,42 @@ const (
 	RoleAdmin  Role = "ADMIN"
 )
 
-// Open connects using the schema datasource environment variable or an explicit URL.
+// Open connects using datasource, project configuration, and an optional explicit URL.
 func Open(ctx context.Context, databaseURL ...string) (*Client, error) {
-	url := os.Getenv(datasourceEnv)
-	switch len(databaseURL) {
-	case 0:
-	case 1:
-		url = databaseURL[0]
-	default:
+	if len(databaseURL) > 1 {
 		return nil, fmt.Errorf("Open accepts at most one database URL")
 	}
-	if url == "" {
-		return nil, fmt.Errorf("supply a database URL or set %s", datasourceEnv)
+	var url string
+	if len(databaseURL) == 1 {
+		url = databaseURL[0]
 	}
-	pool, err := rt.Open(ctx, url, "role", "_role")
+	return openClient(ctx, url, nil)
+}
+
+// OpenWithOptions sets pool and telemetry options explicitly. An empty URL uses the project datasource.
+func OpenWithOptions(ctx context.Context, url string, options rt.Options) (*Client, error) {
+	return openClient(ctx, url, &options)
+}
+
+func openClient(ctx context.Context, url string, explicit *rt.Options) (*Client, error) {
+	url, options, err := rt.ConnectionSettings(datasourceEnv, url, explicit)
 	if err != nil {
 		return nil, err
 	}
-	client := New(pool)
+	pool, err := rt.OpenPool(ctx, url, options, "role")
+	if err != nil {
+		return nil, err
+	}
+	client := New(rt.Observe(pool, options))
 	client.closePool = pool.Close
 	return client, nil
 }
+
+// Debug enables or disables structured, redacted logging for this client and its transactions.
+func (c *Client) Debug(enabled bool) { c.executor.(*rt.ObservedExecutor).Debug(enabled) }
+
+// Stats snapshots query and pool counters shared with this client's transactions.
+func (c *Client) Stats() rt.Stats { return c.executor.(*rt.ObservedExecutor).Stats() }
 
 // Close releases the connection pool created by Open.
 func (c *Client) Close() {
@@ -55,6 +69,8 @@ func (c *Client) Transaction(ctx context.Context, fn func(*Client) error) error 
 	return rt.WithTx(ctx, c.executor, func(executor rt.Executor) error { return fn(New(executor)) })
 }
 
+func (c *Client) Raw(sql string, args ...any) rt.RawQuery { return rt.Raw(c.executor, sql, args...) }
+
 type Client struct {
 	closePool func()
 	executor  rt.Executor
@@ -64,6 +80,7 @@ type Client struct {
 
 // New binds a client to an existing pool, connection, or transaction owned by the caller.
 func New(executor rt.Executor) *Client {
+	executor = rt.Observe(executor, rt.Options{})
 	return &Client{executor: executor,
 		User: &UserClient{executor},
 		Post: &PostClient{executor},
@@ -113,6 +130,7 @@ func (b *changesUser) columns() ([]string, []any) {
 type UserCreate struct {
 	changesUser
 	executor rt.Executor
+	nested   rt.Nested[User, changesUser]
 	conflict []string
 }
 
@@ -132,20 +150,49 @@ func (b *UserCreate) statement() (rt.Statement, error) {
 }
 
 func (b *UserCreate) Save(ctx context.Context) (*User, error) {
-	statement, err := b.statement()
-	if err != nil {
-		return nil, err
-	}
-	return scanUser(b.executor.QueryRow(ctx, statement.SQL, statement.Args...))
+	return b.saveOn(ctx, b.executor)
+}
+
+func (b *UserCreate) saveOn(ctx context.Context, executor rt.Executor) (*User, error) {
+	return rt.Mutate(ctx, executor, b.changesUser, b.nested, func(tx rt.Executor, values *changesUser) (*User, error) {
+		copy := *b
+		copy.changesUser = *values
+		statement, err := copy.statement()
+		if err != nil {
+			return nil, err
+		}
+		return scanUser(tx.QueryRow(ctx, statement.SQL, statement.Args...))
+	})
 }
 
 // CreateMany submits the supplied builders in one PostgreSQL batch.
 func (m *UserClient) CreateMany(ctx context.Context, builders ...*UserCreate) ([]*User, error) {
-	statements := make([]rt.Statement, len(builders))
 	for i, b := range builders {
 		if b == nil {
 			return nil, fmt.Errorf("nil create builder at index %d", i)
 		}
+	}
+	for _, b := range builders {
+		if b.nested.Active() {
+			var result []*User
+			err := rt.WithTx(ctx, m.executor, func(tx rt.Executor) error {
+				for _, item := range builders {
+					row, err := item.saveOn(ctx, tx)
+					if err != nil {
+						return err
+					}
+					result = append(result, row)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			return result, nil
+		}
+	}
+	statements := make([]rt.Statement, len(builders))
+	for i, b := range builders {
 		statement, err := b.statement()
 		if err != nil {
 			return nil, err
@@ -279,7 +326,17 @@ func (filtersUser) IDNE(value string) UserPredicate {
 }
 
 func (filtersUser) IDIn(value ...string) UserPredicate {
+	if value == nil {
+		value = []string{}
+	}
 	return UserPredicate{rt.Predicate{Column: "\"id\"", Op: "IN", Value: value}}
+}
+
+func (filtersUser) IDNotIn(value ...string) UserPredicate {
+	if value == nil {
+		value = []string{}
+	}
+	return UserPredicate{rt.Predicate{Column: "\"id\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersUser) IDLT(value string) UserPredicate {
@@ -315,7 +372,17 @@ func (filtersUser) EmailNE(value string) UserPredicate {
 }
 
 func (filtersUser) EmailIn(value ...string) UserPredicate {
+	if value == nil {
+		value = []string{}
+	}
 	return UserPredicate{rt.Predicate{Column: "\"email\"", Op: "IN", Value: value}}
+}
+
+func (filtersUser) EmailNotIn(value ...string) UserPredicate {
+	if value == nil {
+		value = []string{}
+	}
+	return UserPredicate{rt.Predicate{Column: "\"email\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersUser) EmailLT(value string) UserPredicate {
@@ -342,6 +409,22 @@ func (filtersUser) EmailILike(value string) UserPredicate {
 	return UserPredicate{rt.Predicate{Column: "\"email\"", Op: "ILIKE", Value: value}}
 }
 
+func (filtersUser) EmailContains(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"email\"", Op: "CONTAINS", Value: value}}
+}
+
+func (filtersUser) EmailStartsWith(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"email\"", Op: "PREFIX", Value: value}}
+}
+
+func (filtersUser) EmailEndsWith(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"email\"", Op: "SUFFIX", Value: value}}
+}
+
+func (filtersUser) EmailSearch(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"email\"", Op: "FULLTEXT", Value: value}}
+}
+
 func (orderingUser) EmailAsc() UserOrdering {
 	return UserOrdering{rt.Order{Column: "\"email\"", Desc: false}}
 }
@@ -359,7 +442,17 @@ func (filtersUser) NameNE(value string) UserPredicate {
 }
 
 func (filtersUser) NameIn(value ...string) UserPredicate {
+	if value == nil {
+		value = []string{}
+	}
 	return UserPredicate{rt.Predicate{Column: "\"name\"", Op: "IN", Value: value}}
+}
+
+func (filtersUser) NameNotIn(value ...string) UserPredicate {
+	if value == nil {
+		value = []string{}
+	}
+	return UserPredicate{rt.Predicate{Column: "\"name\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersUser) NameLT(value string) UserPredicate {
@@ -384,6 +477,22 @@ func (filtersUser) NameLike(value string) UserPredicate {
 
 func (filtersUser) NameILike(value string) UserPredicate {
 	return UserPredicate{rt.Predicate{Column: "\"name\"", Op: "ILIKE", Value: value}}
+}
+
+func (filtersUser) NameContains(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"name\"", Op: "CONTAINS", Value: value}}
+}
+
+func (filtersUser) NameStartsWith(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"name\"", Op: "PREFIX", Value: value}}
+}
+
+func (filtersUser) NameEndsWith(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"name\"", Op: "SUFFIX", Value: value}}
+}
+
+func (filtersUser) NameSearch(value string) UserPredicate {
+	return UserPredicate{rt.Predicate{Column: "\"name\"", Op: "FULLTEXT", Value: value}}
 }
 
 func (filtersUser) NameIsNull() UserPredicate {
@@ -411,7 +520,17 @@ func (filtersUser) RoleNE(value Role) UserPredicate {
 }
 
 func (filtersUser) RoleIn(value ...Role) UserPredicate {
+	if value == nil {
+		value = []Role{}
+	}
 	return UserPredicate{rt.Predicate{Column: "\"role\"", Op: "IN", Value: value}}
+}
+
+func (filtersUser) RoleNotIn(value ...Role) UserPredicate {
+	if value == nil {
+		value = []Role{}
+	}
+	return UserPredicate{rt.Predicate{Column: "\"role\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersUser) RoleLT(value Role) UserPredicate {
@@ -441,6 +560,8 @@ func (orderingUser) RoleDesc() UserOrdering {
 type UserQuery struct {
 	executor rt.Executor
 	query    rt.Query
+	fields   []rt.Field[User]
+	includes []func(context.Context, ...*User) error
 }
 
 // Query builds a SELECT for User rows.
@@ -475,14 +596,45 @@ func (q *UserQuery) Offset(n int) *UserQuery { q.query.Offset = &n; return q }
 
 func (q *UserQuery) sql(first bool) (string, []any, error) {
 	options := q.query
-	if len(options.Orders) == 0 {
+	if len(q.fields) > 0 && len(q.includes) > 0 {
+		return "", nil, fmt.Errorf("selecting a partial model cannot load relations")
+	}
+	projection, err := rt.Projection(q.fields, columnsUser)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(options.Orders) == 0 && !(options.Distinct && len(q.fields) > 0) {
 		options.Orders = []rt.Order{{Column: "\"id\""}}
 	}
 	if first && (options.Limit == nil || *options.Limit > 1) {
 		n := 1
 		options.Limit = &n
 	}
-	return rt.Select(tableUser, columnsUser, options)
+	return rt.Select(tableUser, projection, options)
+}
+
+// SQL returns the parameterized SELECT and its bound values.
+func (q *UserQuery) SQL() (string, []any, error) { return q.sql(false) }
+
+// AllWithTotal reads the page and count from the same PostgreSQL statement snapshot.
+func (q *UserQuery) AllWithTotal(ctx context.Context) ([]*User, int64, error) {
+	if len(q.fields) > 0 && len(q.includes) > 0 {
+		return nil, 0, fmt.Errorf("selecting a partial model cannot load relations")
+	}
+	options := q.query
+	if len(options.Orders) == 0 && !(options.Distinct && len(q.fields) > 0) {
+		options.Orders = []rt.Order{{Column: "\"id\""}}
+	}
+	result, total, err := rt.WindowPage(ctx, q.executor, tableUser, []string{"\"id\"", "\"email\"", "\"name\"", "\"role\""}, q.fields, options, scanUser)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, load := range q.includes {
+		if err := load(ctx, result...); err != nil {
+			return nil, 0, err
+		}
+	}
+	return result, total, nil
 }
 
 func (q *UserQuery) All(ctx context.Context) ([]*User, error) {
@@ -497,13 +649,22 @@ func (q *UserQuery) All(ctx context.Context) ([]*User, error) {
 	defer rows.Close()
 	result := make([]*User, 0)
 	for rows.Next() {
-		row, err := scanUser(rows)
+		row, err := rt.ScanSelected(rows, q.fields, scanUser)
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, row)
 	}
-	return result, rt.Translate(rows.Err())
+	if err := rows.Err(); err != nil {
+		return nil, rt.Translate(err)
+	}
+	rows.Close()
+	for _, load := range q.includes {
+		if err := load(ctx, result...); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 func (q *UserQuery) First(ctx context.Context) (*User, error) {
@@ -511,21 +672,39 @@ func (q *UserQuery) First(ctx context.Context) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scanUser(q.executor.QueryRow(ctx, sql, args...))
+	result, err := rt.ScanSelected(q.executor.QueryRow(ctx, sql, args...), q.fields, scanUser)
+	if err != nil {
+		return nil, err
+	}
+	for _, load := range q.includes {
+		if err := load(ctx, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 // Count counts matching records before pagination.
 func (q *UserQuery) Count(ctx context.Context) (int64, error) {
-	sql, args, err := rt.Select(tableUser, "count(*)", rt.Query{Predicates: q.query.Predicates})
+	if !q.query.Distinct {
+		return rt.Scalar[int64](ctx, q.executor, tableUser, "count(*)", q.query.Predicates)
+	}
+	columns, err := rt.Projection(q.fields, columnsUser)
 	if err != nil {
 		return 0, err
 	}
+	sql, args, err := rt.Select(tableUser, columns, rt.Query{Distinct: true, Predicates: q.query.Predicates})
+	if err != nil {
+		return 0, err
+	}
+	sql = "SELECT count(*) FROM (" + sql + ") AS distinct_rows"
 	var count int64
 	err = q.executor.QueryRow(ctx, sql, args...).Scan(&count)
 	return count, rt.Translate(err)
 }
 
 type UserUpdate struct {
+	nested rt.Nested[User, changesUser]
 	changesUser
 	executor rt.Executor
 	filters  []rt.Predicate
@@ -546,12 +725,21 @@ func (m *UserClient) UpdateMany(filters ...UserPredicate) *UserUpdateMany {
 }
 
 func (b *UserUpdate) Save(ctx context.Context) (*User, error) {
-	columns, values := b.columns()
-	sql, args, err := rt.Update(tableUser, columnsUser, columns, values, b.filters)
-	if err != nil {
-		return nil, err
-	}
-	return scanUser(b.executor.QueryRow(ctx, sql, args...))
+	return rt.Mutate(ctx, b.executor, b.changesUser, b.nested, func(tx rt.Executor, changes *changesUser) (*User, error) {
+		columns, values := changes.columns()
+		if len(columns) == 0 && b.nested.Active() && !false {
+			sql, args, err := rt.Select(tableUser, columnsUser, rt.Query{Predicates: b.filters})
+			if err != nil {
+				return nil, err
+			}
+			return scanUser(tx.QueryRow(ctx, sql+" FOR UPDATE", args...))
+		}
+		sql, args, err := rt.Update(tableUser, columnsUser, columns, values, b.filters)
+		if err != nil {
+			return nil, err
+		}
+		return scanUser(tx.QueryRow(ctx, sql, args...))
+	})
 }
 
 func (b *UserUpdateMany) Save(ctx context.Context) (int64, error) {
@@ -581,6 +769,83 @@ func (m *UserClient) DeleteMany(ctx context.Context, filters ...UserPredicate) (
 	return tag.RowsAffected(), rt.Translate(err)
 }
 
+type UserField struct{ value rt.Field[User] }
+
+var UserFields = struct {
+	ID    UserField
+	Email UserField
+	Name  UserField
+	Role  UserField
+}{
+	ID:    UserField{rt.Field[User]{Column: "\"id\"", Dest: func(row *User) any { return &row.ID }}},
+	Email: UserField{rt.Field[User]{Column: "\"email\"", Dest: func(row *User) any { return &row.Email }}},
+	Name:  UserField{rt.Field[User]{Column: "\"name\"", Dest: func(row *User) any { return &row.Name }}},
+	Role:  UserField{rt.Field[User]{Column: "\"role\"", Dest: func(row *User) any { return &row.Role }}},
+}
+
+func (q *UserQuery) Select(fields ...UserField) *UserQuery {
+	q.fields = nil
+	for _, f := range fields {
+		q.fields = append(q.fields, f.value)
+	}
+	return q
+}
+func (q *UserQuery) Distinct() *UserQuery { q.query.Distinct = true; return q }
+func (q *UserQuery) Exists(ctx context.Context) (bool, error) {
+	return rt.Exists(ctx, q.executor, tableUser, q.query.Predicates)
+}
+func (m *UserClient) Exists(ctx context.Context, filters ...UserPredicate) (bool, error) {
+	return m.FindMany(filters...).Exists(ctx)
+}
+
+type UserAggregate struct{ query *UserQuery }
+
+func (q *UserQuery) Aggregate() *UserAggregate { return &UserAggregate{q} }
+func (m *UserClient) Aggregate(filters ...UserPredicate) *UserAggregate {
+	return m.FindMany(filters...).Aggregate()
+}
+func (a *UserAggregate) Count(ctx context.Context) (int64, error) { return a.query.Count(ctx) }
+
+func (filtersUser) And(filters ...UserPredicate) UserPredicate {
+	return UserPredicate{rt.Predicate{Op: "AND", Value: predicatesUser(filters)}}
+}
+func (filtersUser) Or(filters ...UserPredicate) UserPredicate {
+	return UserPredicate{rt.Predicate{Op: "OR", Value: predicatesUser(filters)}}
+}
+func (filtersUser) Not(filter UserPredicate) UserPredicate {
+	return UserPredicate{rt.Predicate{Op: "NOT", Value: []rt.Predicate{filter.predicate}}}
+}
+func (a *UserAggregate) MinEmail(ctx context.Context) (*string, error) {
+	return rt.Scalar[*string](ctx, a.query.executor, tableUser, "MIN(\"email\")", a.query.query.Predicates)
+}
+func (a *UserAggregate) MaxEmail(ctx context.Context) (*string, error) {
+	return rt.Scalar[*string](ctx, a.query.executor, tableUser, "MAX(\"email\")", a.query.query.Predicates)
+}
+func (a *UserAggregate) MinName(ctx context.Context) (*string, error) {
+	return rt.Scalar[*string](ctx, a.query.executor, tableUser, "MIN(\"name\")", a.query.query.Predicates)
+}
+func (a *UserAggregate) MaxName(ctx context.Context) (*string, error) {
+	return rt.Scalar[*string](ctx, a.query.executor, tableUser, "MAX(\"name\")", a.query.query.Predicates)
+}
+func (a *UserAggregate) MinRole(ctx context.Context) (*Role, error) {
+	return rt.Scalar[*Role](ctx, a.query.executor, tableUser, "MIN(\"role\")", a.query.query.Predicates)
+}
+func (a *UserAggregate) MaxRole(ctx context.Context) (*Role, error) {
+	return rt.Scalar[*Role](ctx, a.query.executor, tableUser, "MAX(\"role\")", a.query.query.Predicates)
+}
+
+var relationUser_Posts = rt.Relation{Table: tablePost, Local: []string{"\"id\""}, Remote: []string{"\"author_id\""}}
+
+func (filtersUser) HasPosts(filters ...PostPredicate) UserPredicate {
+	return UserPredicate{rt.Predicate{Op: "RELATION", Value: rt.RelatedFilter{Relation: relationUser_Posts, Filters: predicatesPost(filters)}}}
+}
+
+func (q *UserQuery) WithPosts() *UserQuery {
+	model := &UserClient{q.executor}
+	q.includes = append(q.includes, model.LoadPosts)
+	return q
+}
+
 // LoadPosts populates User.Posts for all supplied parents in batches.
 func (m *UserClient) LoadPosts(ctx context.Context, parents ...*User) error {
 	keys := make([][]any, len(parents))
@@ -590,7 +855,7 @@ func (m *UserClient) LoadPosts(ctx context.Context, parents ...*User) error {
 		}
 		keys[i] = []any{parent.ID}
 	}
-	matches, err := rt.LoadRelated(ctx, m.executor, tablePost, "target.\"id\", target.\"title\", target.\"author_id\", target.\"tags\", target.\"metadata\", target.\"price\", target.\"published\"", "\"id\"", []string{"\"author_id\""}, []string{"uuid"}, keys, scanPost)
+	matches, err := rt.LoadRelated(ctx, m.executor, tablePost, "target.\"id\", target.\"title\", target.\"author_id\", target.\"tags\", target.\"metadata\", target.\"price\", target.\"published\"", "\"id\"", relationUser_Posts.Remote, []string{"uuid"}, keys, scanPost, relationUser_Posts)
 	if err != nil {
 		return err
 	}
@@ -601,6 +866,68 @@ func (m *UserClient) LoadPosts(ctx context.Context, parents ...*User) error {
 		}
 	}
 	return nil
+}
+
+func (b *UserCreate) CreatePosts(builder *PostCreate) *UserCreate {
+	b.nested.After = append(b.nested.After, func(ctx context.Context, tx rt.Executor, parent *User) error {
+		if builder == nil {
+			return fmt.Errorf("missing Post create builder")
+		}
+		childBuilder := *builder
+		childBuilder.set[2], childBuilder.values[2] = true, parent.ID
+		record, err := childBuilder.saveOn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		parent.Posts = append(parent.Posts, record)
+		return nil
+	})
+	return b
+}
+
+func (b *UserUpdate) CreatePosts(builder *PostCreate) *UserUpdate {
+	b.nested.After = append(b.nested.After, func(ctx context.Context, tx rt.Executor, parent *User) error {
+		if builder == nil {
+			return fmt.Errorf("missing Post create builder")
+		}
+		childBuilder := *builder
+		childBuilder.set[2], childBuilder.values[2] = true, parent.ID
+		record, err := childBuilder.saveOn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		parent.Posts = append(parent.Posts, record)
+		return nil
+	})
+	return b
+}
+
+func (b *UserUpdate) UpdatePosts(change func(*PostUpdateMany), filters ...PostPredicate) *UserUpdate {
+	b.nested.After = append(b.nested.After, func(ctx context.Context, tx rt.Executor, parent *User) error {
+		if change == nil {
+			return fmt.Errorf("missing Posts update callback")
+		}
+		q := (&PostClient{tx}).UpdateMany(filters...)
+		q.filters = append(q.filters, relationUser_Posts.Scope(parent.ID)...)
+		change(q)
+		_, err := q.Save(ctx)
+		return err
+	})
+	return b
+}
+
+func (b *UserUpdate) DeletePosts(filters ...PostPredicate) *UserUpdate {
+	b.nested.After = append(b.nested.After, func(ctx context.Context, tx rt.Executor, parent *User) error {
+		scoped := append(predicatesPost(filters), relationUser_Posts.Scope(parent.ID)...)
+
+		sql, args, err := rt.Delete(tablePost, "", scoped)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, sql, args...)
+		return rt.Translate(err)
+	})
+	return b
 }
 
 type Post struct {
@@ -649,6 +976,7 @@ func (b *changesPost) columns() ([]string, []any) {
 type PostCreate struct {
 	changesPost
 	executor rt.Executor
+	nested   rt.Nested[Post, changesPost]
 	conflict []string
 }
 
@@ -674,20 +1002,49 @@ func (b *PostCreate) statement() (rt.Statement, error) {
 }
 
 func (b *PostCreate) Save(ctx context.Context) (*Post, error) {
-	statement, err := b.statement()
-	if err != nil {
-		return nil, err
-	}
-	return scanPost(b.executor.QueryRow(ctx, statement.SQL, statement.Args...))
+	return b.saveOn(ctx, b.executor)
+}
+
+func (b *PostCreate) saveOn(ctx context.Context, executor rt.Executor) (*Post, error) {
+	return rt.Mutate(ctx, executor, b.changesPost, b.nested, func(tx rt.Executor, values *changesPost) (*Post, error) {
+		copy := *b
+		copy.changesPost = *values
+		statement, err := copy.statement()
+		if err != nil {
+			return nil, err
+		}
+		return scanPost(tx.QueryRow(ctx, statement.SQL, statement.Args...))
+	})
 }
 
 // CreateMany submits the supplied builders in one PostgreSQL batch.
 func (m *PostClient) CreateMany(ctx context.Context, builders ...*PostCreate) ([]*Post, error) {
-	statements := make([]rt.Statement, len(builders))
 	for i, b := range builders {
 		if b == nil {
 			return nil, fmt.Errorf("nil create builder at index %d", i)
 		}
+	}
+	for _, b := range builders {
+		if b.nested.Active() {
+			var result []*Post
+			err := rt.WithTx(ctx, m.executor, func(tx rt.Executor) error {
+				for _, item := range builders {
+					row, err := item.saveOn(ctx, tx)
+					if err != nil {
+						return err
+					}
+					result = append(result, row)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			return result, nil
+		}
+	}
+	statements := make([]rt.Statement, len(builders))
+	for i, b := range builders {
 		statement, err := b.statement()
 		if err != nil {
 			return nil, err
@@ -872,7 +1229,17 @@ func (filtersPost) IDNE(value string) PostPredicate {
 }
 
 func (filtersPost) IDIn(value ...string) PostPredicate {
+	if value == nil {
+		value = []string{}
+	}
 	return PostPredicate{rt.Predicate{Column: "\"id\"", Op: "IN", Value: value}}
+}
+
+func (filtersPost) IDNotIn(value ...string) PostPredicate {
+	if value == nil {
+		value = []string{}
+	}
+	return PostPredicate{rt.Predicate{Column: "\"id\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersPost) IDLT(value string) PostPredicate {
@@ -908,7 +1275,17 @@ func (filtersPost) TitleNE(value string) PostPredicate {
 }
 
 func (filtersPost) TitleIn(value ...string) PostPredicate {
+	if value == nil {
+		value = []string{}
+	}
 	return PostPredicate{rt.Predicate{Column: "\"title\"", Op: "IN", Value: value}}
+}
+
+func (filtersPost) TitleNotIn(value ...string) PostPredicate {
+	if value == nil {
+		value = []string{}
+	}
+	return PostPredicate{rt.Predicate{Column: "\"title\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersPost) TitleLT(value string) PostPredicate {
@@ -935,6 +1312,22 @@ func (filtersPost) TitleILike(value string) PostPredicate {
 	return PostPredicate{rt.Predicate{Column: "\"title\"", Op: "ILIKE", Value: value}}
 }
 
+func (filtersPost) TitleContains(value string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"title\"", Op: "CONTAINS", Value: value}}
+}
+
+func (filtersPost) TitleStartsWith(value string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"title\"", Op: "PREFIX", Value: value}}
+}
+
+func (filtersPost) TitleEndsWith(value string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"title\"", Op: "SUFFIX", Value: value}}
+}
+
+func (filtersPost) TitleSearch(value string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"title\"", Op: "FULLTEXT", Value: value}}
+}
+
 func (orderingPost) TitleAsc() PostOrdering {
 	return PostOrdering{rt.Order{Column: "\"title\"", Desc: false}}
 }
@@ -952,7 +1345,17 @@ func (filtersPost) AuthorIDNE(value string) PostPredicate {
 }
 
 func (filtersPost) AuthorIDIn(value ...string) PostPredicate {
+	if value == nil {
+		value = []string{}
+	}
 	return PostPredicate{rt.Predicate{Column: "\"author_id\"", Op: "IN", Value: value}}
+}
+
+func (filtersPost) AuthorIDNotIn(value ...string) PostPredicate {
+	if value == nil {
+		value = []string{}
+	}
+	return PostPredicate{rt.Predicate{Column: "\"author_id\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersPost) AuthorIDLT(value string) PostPredicate {
@@ -987,6 +1390,18 @@ func (filtersPost) TagsNE(value []string) PostPredicate {
 	return PostPredicate{rt.Predicate{Column: "\"tags\"", Op: "<>", Value: value}}
 }
 
+func (filtersPost) TagsContains(value []string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"tags\"", Op: "@>", Value: value}}
+}
+
+func (filtersPost) TagsContainedBy(value []string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"tags\"", Op: "<@", Value: value}}
+}
+
+func (filtersPost) TagsOverlaps(value []string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"tags\"", Op: "&&", Value: value}}
+}
+
 func (orderingPost) TagsAsc() PostOrdering {
 	return PostOrdering{rt.Order{Column: "\"tags\"", Desc: false}}
 }
@@ -1004,7 +1419,25 @@ func (filtersPost) MetadataNE(value json.RawMessage) PostPredicate {
 }
 
 func (filtersPost) MetadataIn(value ...json.RawMessage) PostPredicate {
+	if value == nil {
+		value = []json.RawMessage{}
+	}
 	return PostPredicate{rt.Predicate{Column: "\"metadata\"", Op: "IN", Value: value}}
+}
+
+func (filtersPost) MetadataNotIn(value ...json.RawMessage) PostPredicate {
+	if value == nil {
+		value = []json.RawMessage{}
+	}
+	return PostPredicate{rt.Predicate{Column: "\"metadata\"", Op: "NOT IN", Value: value}}
+}
+
+func (filtersPost) MetadataContains(value json.RawMessage) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"metadata\"", Op: "@>", Value: value}}
+}
+
+func (filtersPost) MetadataHasKey(value string) PostPredicate {
+	return PostPredicate{rt.Predicate{Column: "\"metadata\"", Op: "?", Value: value}}
 }
 
 func (filtersPost) MetadataIsNull() PostPredicate {
@@ -1032,7 +1465,17 @@ func (filtersPost) PriceNE(value pgtype.Numeric) PostPredicate {
 }
 
 func (filtersPost) PriceIn(value ...pgtype.Numeric) PostPredicate {
+	if value == nil {
+		value = []pgtype.Numeric{}
+	}
 	return PostPredicate{rt.Predicate{Column: "\"price\"", Op: "IN", Value: value}}
+}
+
+func (filtersPost) PriceNotIn(value ...pgtype.Numeric) PostPredicate {
+	if value == nil {
+		value = []pgtype.Numeric{}
+	}
+	return PostPredicate{rt.Predicate{Column: "\"price\"", Op: "NOT IN", Value: value}}
 }
 
 func (filtersPost) PriceLT(value pgtype.Numeric) PostPredicate {
@@ -1076,7 +1519,17 @@ func (filtersPost) PublishedNE(value bool) PostPredicate {
 }
 
 func (filtersPost) PublishedIn(value ...bool) PostPredicate {
+	if value == nil {
+		value = []bool{}
+	}
 	return PostPredicate{rt.Predicate{Column: "\"published\"", Op: "IN", Value: value}}
+}
+
+func (filtersPost) PublishedNotIn(value ...bool) PostPredicate {
+	if value == nil {
+		value = []bool{}
+	}
+	return PostPredicate{rt.Predicate{Column: "\"published\"", Op: "NOT IN", Value: value}}
 }
 
 func (orderingPost) PublishedAsc() PostOrdering {
@@ -1090,6 +1543,8 @@ func (orderingPost) PublishedDesc() PostOrdering {
 type PostQuery struct {
 	executor rt.Executor
 	query    rt.Query
+	fields   []rt.Field[Post]
+	includes []func(context.Context, ...*Post) error
 }
 
 // Query builds a SELECT for Post rows.
@@ -1124,14 +1579,45 @@ func (q *PostQuery) Offset(n int) *PostQuery { q.query.Offset = &n; return q }
 
 func (q *PostQuery) sql(first bool) (string, []any, error) {
 	options := q.query
-	if len(options.Orders) == 0 {
+	if len(q.fields) > 0 && len(q.includes) > 0 {
+		return "", nil, fmt.Errorf("selecting a partial model cannot load relations")
+	}
+	projection, err := rt.Projection(q.fields, columnsPost)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(options.Orders) == 0 && !(options.Distinct && len(q.fields) > 0) {
 		options.Orders = []rt.Order{{Column: "\"id\""}}
 	}
 	if first && (options.Limit == nil || *options.Limit > 1) {
 		n := 1
 		options.Limit = &n
 	}
-	return rt.Select(tablePost, columnsPost, options)
+	return rt.Select(tablePost, projection, options)
+}
+
+// SQL returns the parameterized SELECT and its bound values.
+func (q *PostQuery) SQL() (string, []any, error) { return q.sql(false) }
+
+// AllWithTotal reads the page and count from the same PostgreSQL statement snapshot.
+func (q *PostQuery) AllWithTotal(ctx context.Context) ([]*Post, int64, error) {
+	if len(q.fields) > 0 && len(q.includes) > 0 {
+		return nil, 0, fmt.Errorf("selecting a partial model cannot load relations")
+	}
+	options := q.query
+	if len(options.Orders) == 0 && !(options.Distinct && len(q.fields) > 0) {
+		options.Orders = []rt.Order{{Column: "\"id\""}}
+	}
+	result, total, err := rt.WindowPage(ctx, q.executor, tablePost, []string{"\"id\"", "\"title\"", "\"author_id\"", "\"tags\"", "\"metadata\"", "\"price\"", "\"published\""}, q.fields, options, scanPost)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, load := range q.includes {
+		if err := load(ctx, result...); err != nil {
+			return nil, 0, err
+		}
+	}
+	return result, total, nil
 }
 
 func (q *PostQuery) All(ctx context.Context) ([]*Post, error) {
@@ -1146,13 +1632,22 @@ func (q *PostQuery) All(ctx context.Context) ([]*Post, error) {
 	defer rows.Close()
 	result := make([]*Post, 0)
 	for rows.Next() {
-		row, err := scanPost(rows)
+		row, err := rt.ScanSelected(rows, q.fields, scanPost)
 		if err != nil {
 			return nil, err
 		}
 		result = append(result, row)
 	}
-	return result, rt.Translate(rows.Err())
+	if err := rows.Err(); err != nil {
+		return nil, rt.Translate(err)
+	}
+	rows.Close()
+	for _, load := range q.includes {
+		if err := load(ctx, result...); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 func (q *PostQuery) First(ctx context.Context) (*Post, error) {
@@ -1160,21 +1655,39 @@ func (q *PostQuery) First(ctx context.Context) (*Post, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scanPost(q.executor.QueryRow(ctx, sql, args...))
+	result, err := rt.ScanSelected(q.executor.QueryRow(ctx, sql, args...), q.fields, scanPost)
+	if err != nil {
+		return nil, err
+	}
+	for _, load := range q.includes {
+		if err := load(ctx, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 // Count counts matching records before pagination.
 func (q *PostQuery) Count(ctx context.Context) (int64, error) {
-	sql, args, err := rt.Select(tablePost, "count(*)", rt.Query{Predicates: q.query.Predicates})
+	if !q.query.Distinct {
+		return rt.Scalar[int64](ctx, q.executor, tablePost, "count(*)", q.query.Predicates)
+	}
+	columns, err := rt.Projection(q.fields, columnsPost)
 	if err != nil {
 		return 0, err
 	}
+	sql, args, err := rt.Select(tablePost, columns, rt.Query{Distinct: true, Predicates: q.query.Predicates})
+	if err != nil {
+		return 0, err
+	}
+	sql = "SELECT count(*) FROM (" + sql + ") AS distinct_rows"
 	var count int64
 	err = q.executor.QueryRow(ctx, sql, args...).Scan(&count)
 	return count, rt.Translate(err)
 }
 
 type PostUpdate struct {
+	nested rt.Nested[Post, changesPost]
 	changesPost
 	executor rt.Executor
 	filters  []rt.Predicate
@@ -1195,12 +1708,21 @@ func (m *PostClient) UpdateMany(filters ...PostPredicate) *PostUpdateMany {
 }
 
 func (b *PostUpdate) Save(ctx context.Context) (*Post, error) {
-	columns, values := b.columns()
-	sql, args, err := rt.Update(tablePost, columnsPost, columns, values, b.filters)
-	if err != nil {
-		return nil, err
-	}
-	return scanPost(b.executor.QueryRow(ctx, sql, args...))
+	return rt.Mutate(ctx, b.executor, b.changesPost, b.nested, func(tx rt.Executor, changes *changesPost) (*Post, error) {
+		columns, values := changes.columns()
+		if len(columns) == 0 && b.nested.Active() && !false {
+			sql, args, err := rt.Select(tablePost, columnsPost, rt.Query{Predicates: b.filters})
+			if err != nil {
+				return nil, err
+			}
+			return scanPost(tx.QueryRow(ctx, sql+" FOR UPDATE", args...))
+		}
+		sql, args, err := rt.Update(tablePost, columnsPost, columns, values, b.filters)
+		if err != nil {
+			return nil, err
+		}
+		return scanPost(tx.QueryRow(ctx, sql, args...))
+	})
 }
 
 func (b *PostUpdateMany) Save(ctx context.Context) (int64, error) {
@@ -1230,6 +1752,105 @@ func (m *PostClient) DeleteMany(ctx context.Context, filters ...PostPredicate) (
 	return tag.RowsAffected(), rt.Translate(err)
 }
 
+type PostField struct{ value rt.Field[Post] }
+
+var PostFields = struct {
+	ID        PostField
+	Title     PostField
+	AuthorID  PostField
+	Tags      PostField
+	Metadata  PostField
+	Price     PostField
+	Published PostField
+}{
+	ID:        PostField{rt.Field[Post]{Column: "\"id\"", Dest: func(row *Post) any { return &row.ID }}},
+	Title:     PostField{rt.Field[Post]{Column: "\"title\"", Dest: func(row *Post) any { return &row.Title }}},
+	AuthorID:  PostField{rt.Field[Post]{Column: "\"author_id\"", Dest: func(row *Post) any { return &row.AuthorID }}},
+	Tags:      PostField{rt.Field[Post]{Column: "\"tags\"", Dest: func(row *Post) any { return &row.Tags }}},
+	Metadata:  PostField{rt.Field[Post]{Column: "\"metadata\"", Dest: func(row *Post) any { return &row.Metadata }}},
+	Price:     PostField{rt.Field[Post]{Column: "\"price\"", Dest: func(row *Post) any { return &row.Price }}},
+	Published: PostField{rt.Field[Post]{Column: "\"published\"", Dest: func(row *Post) any { return &row.Published }}},
+}
+
+func (q *PostQuery) Select(fields ...PostField) *PostQuery {
+	q.fields = nil
+	for _, f := range fields {
+		q.fields = append(q.fields, f.value)
+	}
+	return q
+}
+func (q *PostQuery) Distinct() *PostQuery { q.query.Distinct = true; return q }
+func (q *PostQuery) Exists(ctx context.Context) (bool, error) {
+	return rt.Exists(ctx, q.executor, tablePost, q.query.Predicates)
+}
+func (m *PostClient) Exists(ctx context.Context, filters ...PostPredicate) (bool, error) {
+	return m.FindMany(filters...).Exists(ctx)
+}
+
+type PostAggregate struct{ query *PostQuery }
+
+func (q *PostQuery) Aggregate() *PostAggregate { return &PostAggregate{q} }
+func (m *PostClient) Aggregate(filters ...PostPredicate) *PostAggregate {
+	return m.FindMany(filters...).Aggregate()
+}
+func (a *PostAggregate) Count(ctx context.Context) (int64, error) { return a.query.Count(ctx) }
+
+func (filtersPost) And(filters ...PostPredicate) PostPredicate {
+	return PostPredicate{rt.Predicate{Op: "AND", Value: predicatesPost(filters)}}
+}
+func (filtersPost) Or(filters ...PostPredicate) PostPredicate {
+	return PostPredicate{rt.Predicate{Op: "OR", Value: predicatesPost(filters)}}
+}
+func (filtersPost) Not(filter PostPredicate) PostPredicate {
+	return PostPredicate{rt.Predicate{Op: "NOT", Value: []rt.Predicate{filter.predicate}}}
+}
+func (a *PostAggregate) MinTitle(ctx context.Context) (*string, error) {
+	return rt.Scalar[*string](ctx, a.query.executor, tablePost, "MIN(\"title\")", a.query.query.Predicates)
+}
+func (a *PostAggregate) MaxTitle(ctx context.Context) (*string, error) {
+	return rt.Scalar[*string](ctx, a.query.executor, tablePost, "MAX(\"title\")", a.query.query.Predicates)
+}
+func (b *PostUpdate) IncrementPrice(value pgtype.Numeric) *PostUpdate {
+	b.set[5], b.values[5] = true, rt.Delta{Value: value, Subtract: false}
+	return b
+}
+func (b *PostUpdate) DecrementPrice(value pgtype.Numeric) *PostUpdate {
+	b.set[5], b.values[5] = true, rt.Delta{Value: value, Subtract: true}
+	return b
+}
+func (b *PostUpdateMany) IncrementPrice(value pgtype.Numeric) *PostUpdateMany {
+	b.set[5], b.values[5] = true, rt.Delta{Value: value, Subtract: false}
+	return b
+}
+func (b *PostUpdateMany) DecrementPrice(value pgtype.Numeric) *PostUpdateMany {
+	b.set[5], b.values[5] = true, rt.Delta{Value: value, Subtract: true}
+	return b
+}
+func (a *PostAggregate) MinPrice(ctx context.Context) (*pgtype.Numeric, error) {
+	return rt.Scalar[*pgtype.Numeric](ctx, a.query.executor, tablePost, "MIN(\"price\")", a.query.query.Predicates)
+}
+func (a *PostAggregate) MaxPrice(ctx context.Context) (*pgtype.Numeric, error) {
+	return rt.Scalar[*pgtype.Numeric](ctx, a.query.executor, tablePost, "MAX(\"price\")", a.query.query.Predicates)
+}
+func (a *PostAggregate) SumPrice(ctx context.Context) (*pgtype.Numeric, error) {
+	return rt.Scalar[*pgtype.Numeric](ctx, a.query.executor, tablePost, "SUM(\"price\")", a.query.query.Predicates)
+}
+func (a *PostAggregate) AvgPrice(ctx context.Context) (*pgtype.Numeric, error) {
+	return rt.Scalar[*pgtype.Numeric](ctx, a.query.executor, tablePost, "AVG(\"price\")", a.query.query.Predicates)
+}
+
+var relationPost_Author = rt.Relation{Table: tableUser, Local: []string{"\"author_id\""}, Remote: []string{"\"id\""}}
+
+func (filtersPost) HasAuthor(filters ...UserPredicate) PostPredicate {
+	return PostPredicate{rt.Predicate{Op: "RELATION", Value: rt.RelatedFilter{Relation: relationPost_Author, Filters: predicatesUser(filters)}}}
+}
+
+func (q *PostQuery) WithAuthor() *PostQuery {
+	model := &PostClient{q.executor}
+	q.includes = append(q.includes, model.LoadAuthor)
+	return q
+}
+
 // LoadAuthor populates Post.Author for all supplied parents in batches.
 func (m *PostClient) LoadAuthor(ctx context.Context, parents ...*Post) error {
 	keys := make([][]any, len(parents))
@@ -1239,7 +1860,7 @@ func (m *PostClient) LoadAuthor(ctx context.Context, parents ...*Post) error {
 		}
 		keys[i] = []any{parent.AuthorID}
 	}
-	matches, err := rt.LoadRelated(ctx, m.executor, tableUser, "target.\"id\", target.\"email\", target.\"name\", target.\"role\"", "\"id\"", []string{"\"id\""}, []string{"uuid"}, keys, scanUser)
+	matches, err := rt.LoadRelated(ctx, m.executor, tableUser, "target.\"id\", target.\"email\", target.\"name\", target.\"role\"", "\"id\"", relationPost_Author.Remote, []string{"uuid"}, keys, scanUser, relationPost_Author)
 	if err != nil {
 		return err
 	}
@@ -1250,4 +1871,62 @@ func (m *PostClient) LoadAuthor(ctx context.Context, parents ...*Post) error {
 		}
 	}
 	return nil
+}
+
+func (b *PostCreate) CreateAuthor(builder *UserCreate) *PostCreate {
+	b.nested.Before = append(b.nested.Before, func(ctx context.Context, tx rt.Executor, values *changesPost) error {
+		if builder == nil {
+			return fmt.Errorf("missing User create builder")
+		}
+		created, err := builder.saveOn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		values.set[2], values.values[2] = true, created.ID
+		return nil
+	})
+	return b
+}
+
+func (b *PostUpdate) CreateAuthor(builder *UserCreate) *PostUpdate {
+	b.nested.Before = append(b.nested.Before, func(ctx context.Context, tx rt.Executor, values *changesPost) error {
+		if builder == nil {
+			return fmt.Errorf("missing User create builder")
+		}
+		created, err := builder.saveOn(ctx, tx)
+		if err != nil {
+			return err
+		}
+		values.set[2], values.values[2] = true, created.ID
+		return nil
+	})
+	return b
+}
+
+func (b *PostUpdate) UpdateAuthor(change func(*UserUpdateMany), filters ...UserPredicate) *PostUpdate {
+	b.nested.After = append(b.nested.After, func(ctx context.Context, tx rt.Executor, parent *Post) error {
+		if change == nil {
+			return fmt.Errorf("missing Author update callback")
+		}
+		q := (&UserClient{tx}).UpdateMany(filters...)
+		q.filters = append(q.filters, relationPost_Author.Scope(parent.AuthorID)...)
+		change(q)
+		_, err := q.Save(ctx)
+		return err
+	})
+	return b
+}
+
+func (b *PostUpdate) DeleteAuthor(filters ...UserPredicate) *PostUpdate {
+	b.nested.After = append(b.nested.After, func(ctx context.Context, tx rt.Executor, parent *Post) error {
+		scoped := append(predicatesUser(filters), relationPost_Author.Scope(parent.AuthorID)...)
+
+		sql, args, err := rt.Delete(tableUser, "", scoped)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, sql, args...)
+		return rt.Translate(err)
+	})
+	return b
 }

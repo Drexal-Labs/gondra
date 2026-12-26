@@ -1,0 +1,140 @@
+name: Package CLI release
+on:
+  pull_request:
+    paths:
+      - .gitattributes
+      - compiler/src/plugins/bundled/**
+      - compiler/tests/update-fixtures/**
+      - compiler/Cargo.toml
+      - compiler/src/self_update.rs
+      - compiler/src/self_update/**
+      - scripts/package_release.py
+      - scripts/release_manifests.py
+      - scripts/test_release_manifests.py
+      - scripts/cache_private_package.py
+      - scripts/publish_stable_feed.py
+      - scripts/install.sh
+      - .github/workflows/release.yml
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: package-release-${{ github.event.release.tag_name || github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  package:
+    if: github.event_name == 'pull_request' || startsWith(github.event.release.tag_name, 'v')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - if: runner.os == 'Windows'
+        name: Configure AWS-LC native build tools
+        shell: pwsh
+        run: |
+          cmake --version
+          'AWS_LC_SYS_PREBUILT_NASM=1' >> $env:GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test signed release verification and native executable replacement
+        run: cargo test --locked --bin gondra self_update::tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check the tag, build and smoke-test the native CLI
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            python scripts/package_release.py --candidate --out dist
+          else
+            python scripts/package_release.py --tag "$RELEASE_TAG" --out dist
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gondra-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+  manifests:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gondra-*
+          merge-multiple: true
+          path: dist
+      - name: Generate and validate the package definitions and checksums
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          tag="${RELEASE_TAG:-$(python3 -c 'import tomllib; print("v" + tomllib.load(open("compiler/Cargo.toml","rb"))["package"]["version"])')}"
+          python3 -B scripts/test_release_manifests.py
+          python3 scripts/release_manifests.py --tag "$tag" --dist dist
+          ruby -c dist/gondra.rb
+          (cd dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution
+          path: dist/
+  release:
+    if: github.event_name == 'release'
+    needs: manifests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution
+          path: dist
+      - uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Sign, verify signer identity, then publish release assets
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$RELEASE_TAG" --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+          gh release upload "$RELEASE_TAG" gondra-* gondra.rb gondra.json SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$RELEASE_TAG" SHA256SUMS.sigstore.json --clobber --repo "$GITHUB_REPOSITORY"
+  feed:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          path: feed
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution
+          path: assets
+      - name: Advance the stable Homebrew tap and Scoop bucket
+        working-directory: feed
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python3 scripts/publish_stable_feed.py --repo . --assets ../assets --tag "$RELEASE_TAG"
