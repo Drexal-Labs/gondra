@@ -345,6 +345,14 @@ pub fn project(
             created.write(&schema_path, source.as_bytes())?;
         }
         created.directory(&migrations)?;
+        created.add(
+            &migrations.join(".gitattributes"),
+            b"migration.sql -text\nschema.json -text\n",
+        )?;
+        created.add(
+            &root.join(".gitattributes"),
+            b"gondra-plugin.*.openapi.json -text\n",
+        )?;
         if seed.is_none()
             || seed
                 .as_deref()

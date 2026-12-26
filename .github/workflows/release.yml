@@ -2,6 +2,9 @@ name: Package CLI release
 on:
   pull_request:
     paths:
+      - .gitattributes
+      - compiler/src/plugins/bundled/**
+      - compiler/tests/update-fixtures/**
       - compiler/Cargo.toml
       - compiler/src/self_update.rs
       - compiler/src/self_update/**

@@ -56,6 +56,9 @@ fn named_init_scaffolds_a_standalone_project_without_modifying_parent_module() {
         assert!(root.join(file).is_file(), "missing {file}");
     }
     assert!(root.join("migrations").is_dir());
+    assert!(fs::read_to_string(root.join("migrations/.gitattributes"))
+        .unwrap()
+        .contains("migration.sql -text"));
     assert!(fs::read_to_string(root.join("go.mod"))
         .unwrap()
         .contains(&format!(
